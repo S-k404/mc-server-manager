@@ -62,12 +62,15 @@ def test_atomic_write_replaces_whole_files_and_leaves_nothing_behind(tmp_path):
     p = tmp_path / "a.json"
     core.write_json_atomic(p, {"x": 1})
     assert json.loads(p.read_text()) == {"x": 1} and p.read_text().endswith("\n")
-    assert stat.S_IMODE(p.stat().st_mode) == 0o644                          # a new file: readable, not private
+    if sys.platform != "win32":
+        assert stat.S_IMODE(p.stat().st_mode) == 0o644                          # a new file: readable, not private
     p.chmod(0o640)
     core.write_json_atomic(p, {"x": 2})
-    assert stat.S_IMODE(p.stat().st_mode) == 0o640                          # an existing file keeps its permissions
+    if sys.platform != "win32":
+        assert stat.S_IMODE(p.stat().st_mode) == 0o640                          # an existing file keeps its permissions
     core.write_atomic(tmp_path / "secret", b"k", mode=0o600)
-    assert stat.S_IMODE((tmp_path / "secret").stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE((tmp_path / "secret").stat().st_mode) == 0o600
     assert sorted(f.name for f in tmp_path.iterdir()) == ["a.json", "secret"]     # no temp files left
 
 

@@ -1,16 +1,96 @@
-"""Everything OS-specific lives here, so the rest of mcctl runs on macOS now and Linux later."""
+"""Everything OS-specific lives here, so mcctl runs on macOS, Linux, and Windows 11."""
+import os
 import platform as _platform
 import shutil
 import socket
 import subprocess
-import time
 import sys
+import time
 from pathlib import Path
 
 import psutil
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
+IS_WIN = sys.platform == "win32"
+
+
+def enable_vt_console():
+    """Enable UTF-8 streams and VT100 escape sequences on Windows 11 consoles."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetConsoleOutputCP(65001)
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except (OSError, AttributeError):
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, AttributeError, ValueError):
+            pass
+
+
+def lock_fd(fd, blocking=False):
+    """Acquire an exclusive lock on file descriptor `fd`."""
+    if fcntl is not None:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        fcntl.flock(fd, flags)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+        msvcrt.locking(fd, mode, 1)
+
+
+def unlock_fd(fd):
+    """Release an exclusive lock on file descriptor `fd`."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def tail_file(path, lines=40, follow=False):
+    """Cross-platform fallback for `tail -n <lines> [-f]` when /usr/bin/tail is unavailable."""
+    from collections import deque
+
+    p = Path(path)
+    with p.open("r", encoding="utf-8", errors="replace") as f:
+        recent = deque(f, maxlen=max(0, lines))
+        for line in recent:
+            sys.stdout.write(line)
+        sys.stdout.flush()
+        if not follow:
+            return
+        try:
+            while True:
+                chunk = f.read()
+                if chunk:
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+                else:
+                    time.sleep(0.25)
+        except KeyboardInterrupt:
+            pass
 
 
 def keep_awake_prefix():
@@ -64,6 +144,16 @@ def _vpn_active():
         out = subprocess.run(["netstat", "-rn", "-f", "inet"], capture_output=True, text=True).stdout
         defaults = [ln.split()[-1] for ln in out.splitlines() if ln.startswith("default")]
         return bool(defaults) and defaults[0].startswith("utun")
+    if IS_WIN:
+        try:
+            stats = psutil.net_if_stats()
+        except OSError:
+            return False
+        for name, st in stats.items():
+            low = name.lower()
+            if st.isup and any(tok in low for tok in ("proton", "wireguard", "wintun", "tun", "wg")):
+                return True
+        return False
     try:
         out = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True).stdout
     except OSError:
@@ -93,7 +183,8 @@ def proton_allows_lan():
 
 
 def copy_to_clipboard(text):
-    for tool in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+    tools = (["clip"],) if IS_WIN else (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])
+    for tool in tools:
         if shutil.which(tool[0]):
             subprocess.run(tool, input=text, text=True)
             return True
@@ -119,16 +210,20 @@ def total_ram_gb():
 
 def java_target():
     """(os, arch) names as used by the Adoptium API."""
-    os_name = "mac" if IS_MAC else "linux"
-    arch = "aarch64" if _platform.machine() in ("arm64", "aarch64") else "x64"
+    os_name = "mac" if IS_MAC else ("windows" if IS_WIN else "linux")
+    machine = _platform.machine().lower()
+    arch = "aarch64" if machine in ("arm64", "aarch64") else "x64"
     return os_name, arch
 
 
 def java_bins(runtime_dir):
-    """All java binaries inside extracted JRE folders (macOS bundle or Linux layout)."""
+    """All java binaries inside extracted JRE folders (macOS, Linux, or Windows layout)."""
     yield from Path(runtime_dir).glob("*/Contents/Home/bin/java")
     yield from Path(runtime_dir).glob("*/bin/java")
+    yield from Path(runtime_dir).glob("*/bin/java.exe")
 
 
 def tmux_path():
+    if IS_WIN:
+        return shutil.which("tmux") or "tmux"
     return shutil.which("tmux") or ("/opt/homebrew/bin/tmux" if IS_MAC else "/usr/bin/tmux")

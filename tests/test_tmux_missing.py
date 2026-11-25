@@ -28,6 +28,7 @@ def test_force_stop_without_tmux_just_says_it_is_not_running(make_server, capsys
 
 def test_starting_a_native_server_says_how_to_install_tmux_and_leaves_it_stopped(make_server, monkeypatch):
     s = make_server()
+    monkeypatch.setattr(servers.platform, "IS_WIN", False)
     monkeypatch.setattr(servers.provision, "ensure_java", lambda major: "java")
     monkeypatch.setattr(core.Server, "launch_argv", lambda self, java: ["java"])
     monkeypatch.setattr(core.Server, "ensure_rcon", lambda self, others=(): None)

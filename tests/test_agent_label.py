@@ -91,5 +91,6 @@ def test_status_looks_under_the_old_name_until_it_is_moved(mac):
 
 def test_linux_has_no_old_name_to_move(tmp_path, monkeypatch):
     monkeypatch.setattr(platform, "IS_MAC", False)
+    monkeypatch.setattr(platform, "IS_WIN", False)
     monkeypatch.setattr(agent, "UNIT", tmp_path / "mc-agent.service")
     assert not agent.legacy_installed() and not agent.agent_installed()

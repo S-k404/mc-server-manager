@@ -41,6 +41,7 @@ jobs:
           - { name: "Ubuntu, Python 3.13", os: ubuntu-latest, python: "3.13" }
           - { name: "Ubuntu, Python 3.14", os: ubuntu-latest, python: "3.14" }
           - { name: "macOS, Python 3.14", os: macos-latest, python: "3.14" }
+          - { name: "Windows, Python 3.13", os: windows-latest, python: "3.13" }
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7

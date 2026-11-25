@@ -1,6 +1,7 @@
 """Safe file editing (Files tab): confinement, validation, versions, atomic writes, no-overwrite imports."""
 import json
 import os
+import sys
 
 import pytest
 
@@ -46,7 +47,9 @@ def test_save_keeps_previous_version_and_writes_atomically(srv):
     p = srv.dir / "config" / "mod.toml"
     os.chmod(p, 0o640)
     assert files.save_text(srv, "config/mod.toml", "a = 2\n") == "saved"
-    assert p.read_text() == "a = 2\n" and (p.stat().st_mode & 0o777) == 0o640     # mode preserved
+    assert p.read_text() == "a = 2\n"
+    if sys.platform != "win32":
+        assert (p.stat().st_mode & 0o777) == 0o640                              # mode preserved
     assert not list(srv.dir.rglob("*.mc-tmp"))                                     # no temp file left behind
     versions = files.list_versions(srv, "config/mod.toml")
     assert len(versions) == 1 and versions[0].read_text() == "a = 1\n"

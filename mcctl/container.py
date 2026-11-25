@@ -12,8 +12,13 @@ from .core import die
 NETWORK = "minecraftvps"   # the private docker network ("fake VPS") everything joins
 # Everything we run gets no Linux capabilities and can't gain any (gluetun is the one exception: it needs NET_ADMIN).
 HARDENING = ("--cap-drop", "ALL", "--security-opt", "no-new-privileges")
-DOCKER_PATHS = ("/usr/local/bin/docker", "/opt/homebrew/bin/docker",
-                "/Applications/Docker.app/Contents/Resources/bin/docker", "/usr/bin/docker")
+DOCKER_PATHS = (
+    "/usr/local/bin/docker",
+    "/opt/homebrew/bin/docker",
+    "/Applications/Docker.app/Contents/Resources/bin/docker",
+    "/usr/bin/docker",
+    r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",
+)
 
 
 @functools.cache

@@ -5,6 +5,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -43,9 +44,14 @@ def ensure_java(major):
     info(f"  downloading Java {major} runtime...")
     RUNTIME.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        archive = download(url, f"{tmp}/jre.tar.gz")
-        with tarfile.open(archive) as t:
-            t.extractall(RUNTIME, filter="data")
+        ext = "zip" if os_name == "windows" else "tar.gz"
+        archive = download(url, f"{tmp}/jre.{ext}")
+        if os_name == "windows":
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(RUNTIME)
+        else:
+            with tarfile.open(archive) as t:
+                t.extractall(RUNTIME, filter="data")
     java = installed_javas().get(major)
     if not java:
         die(f"Java {major} download did not produce a usable runtime.")

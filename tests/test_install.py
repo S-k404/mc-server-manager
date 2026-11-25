@@ -2,9 +2,12 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="install.sh targets POSIX sh/symlinks; Windows uses install.ps1")
 
 SCRIPT = Path(__file__).resolve().parent.parent / "install.sh"
 TOOLS = ("sh", "dirname", "ln", "mkdir", "echo")             # what the script needs from the system; nothing else is on PATH

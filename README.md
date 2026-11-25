@@ -16,7 +16,7 @@
 [![CI](https://github.com/S-k404/mc-server-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/S-k404/mc-server-manager/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
-![macOS | Linux](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)
+![macOS | Linux | Windows 11](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%2011-lightgrey)
 
 <img src="docs/images/dashboard-overview.svg" alt="The mc dashboard showing a running server with three players, 20 TPS and its recent events" width="860">
 
@@ -43,7 +43,7 @@ full-screen dashboard in the same terminal.
 | --- | --- |
 | **Interfaces** | `mc` Typer CLI and full-screen Textual TUI dashboard (`mc dashboard`) for local Paper, Fabric, Vanilla and Forge servers |
 | **Safety** | Never deletes a world: automatic pre-upgrade and scheduled tar backups (`backups/`) with checksum verification |
-| **Runtimes** | Native Java in detached `tmux` sessions (`mc-<name>`) or isolated Docker containers with RCON console attach |
+| **Runtimes** | Native Java in detached `tmux` sessions (`mc-<name>`) on macOS/Linux, detached subprocess runner on Windows 11, or isolated Docker containers with RCON console attach |
 | **Networking** | Three share modes (`hidden` loopback, `local` Wi-Fi, `internet` ProtonVPN port-forward + Simple Voice Chat UDP) |
 | **Diagnostics** | Built-in `moddoctor`, multiplayer status-ping `speedtest`, and hop-by-hop VPN forwarder `trace` |
 <!-- /datasheet:figure -->
@@ -72,8 +72,10 @@ full-screen dashboard in the same terminal.
 
 ## Quick start
 
-You need a Mac or a Linux machine, `git` and [tmux](https://github.com/tmux/tmux). Python 3.12 or newer and Java are fetched for
+You need macOS, Linux (`git` and [tmux](https://github.com/tmux/tmux)), or Windows 11 (`git`, native subprocess runner — no `tmux` needed). Python 3.12 or newer and Java are fetched for
 you if the machine does not have them.
+
+**macOS / Linux:**
 
 ```sh
 git clone https://github.com/S-k404/mc-server-manager.git
@@ -82,6 +84,17 @@ cd mc-server-manager
 mc create survival              # latest Minecraft, Fabric, 4 GB of RAM (`mc create` alone asks the questions instead)
 mc start                        # starts it; downloads Java first if it is missing
 mc                              # opens the dashboard
+```
+
+**Windows 11 (PowerShell):**
+
+```powershell
+git clone https://github.com/S-k404/mc-server-manager.git
+cd mc-server-manager
+.\install.ps1                   # creates .venv with uv and puts mc.cmd on user PATH
+mc create survival
+mc start
+mc
 ```
 
 Options go on `mc create`: for example `mc create builds --loader paper --version 1.21.4 --ram 6`. List what is available with `mc versions`
@@ -118,7 +131,7 @@ mc doctor                       # health check
 |---|---|
 | macOS | Developed and used day to day on Apple Silicon. A few things are macOS-only and say so (per-player latency in `mc speedtest`, Apple's `networkQuality`, the Bonjour name in `local` share mode) |
 | Linux | The tests run on Ubuntu in CI, and a VPS is the usual place ([docs/REMOTE.md](docs/REMOTE.md)). Other distributions should work but are not tested |
-| Windows | Not supported |
+| Windows 11 | Native detached Java subprocess runner (`mcctl.winrunner`), Task Scheduler agent support, `.\install.ps1` / `mc.cmd`, VT100 console, and `windows-latest` CI matrix |
 
 ## How it works
 

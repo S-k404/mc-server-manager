@@ -50,6 +50,7 @@ app = typer.Typer(add_completion=True, no_args_is_help=False, rich_markup_mode="
 def main(ctx: typer.Context,
          server: Optional[str] = typer.Option(None, "-s", "--server", help="Server to act on (name, a,b, or all).",
                                               autocompletion=complete_servers)):
+    platform.enable_vt_console()
     STATE["target"] = server
     if ctx.invoked_subcommand is None:
         dash()
@@ -344,6 +345,48 @@ def info():
         console.print(f"  From anywhere: {a['internet']}")
 
 
+def _windows_console_attach(s):
+    import threading
+
+    console.print(f"Opening '{s.name}' console (Windows runner). Type commands; Ctrl-C or empty EOF exits.")
+    if s.log_path.exists():
+        platform.tail_file(s.log_path, lines=25, follow=False)
+    stop_flag = threading.Event()
+
+    def _follow():
+        import time
+
+        pos = s.log_path.stat().st_size if s.log_path.exists() else 0
+        while not stop_flag.is_set():
+            if s.log_path.exists():
+                size = s.log_path.stat().st_size
+                if size < pos:
+                    pos = 0
+                if size > pos:
+                    with s.log_path.open("r", encoding="utf-8", errors="replace") as f:
+                        f.seek(pos)
+                        chunk = f.read()
+                        pos += len(chunk.encode("utf-8", errors="replace"))
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+            time.sleep(0.25)
+
+    t = threading.Thread(target=_follow, daemon=True)
+    t.start()
+    try:
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            cmd = line.rstrip("\r\n")
+            if cmd:
+                s.send(cmd)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_flag.set()
+
+
 @app.command("console")
 def console_cmd():
     """Live server console (type commands; Ctrl-b then d to leave it running)."""
@@ -355,7 +398,12 @@ def console_cmd():
         console.print(f"Opening '{s.name}' console (Docker). Type commands; leave it running with [bold]Ctrl-c[/].")
         console.print(core.dk_tail(s), markup=False)
         path = container.docker_path()
+        if platform.IS_WIN:
+            import subprocess
+            raise typer.Exit(subprocess.call([path, "attach", "--sig-proxy=false", s.container]))
         os.execv(path, [path, "attach", "--sig-proxy=false", s.container])
+    if platform.IS_WIN:
+        return _windows_console_attach(s)
     console.print(f"Opening '{s.name}' console. Leave it running with [bold]Ctrl-b then d[/].")
     os.execv(TMUX, [TMUX, "attach", "-t", f"={s.session}"])
 
@@ -376,6 +424,9 @@ def logs(lines: int = typer.Argument(40), follow: bool = typer.Option(False, "-f
     s = one()
     if not s.log_path.exists():
         die("No log yet.")
+    if platform.IS_WIN or not os.path.exists("/usr/bin/tail"):
+        platform.tail_file(s.log_path, lines=lines, follow=follow)
+        return
     args = ["tail", "-n", str(lines)] + (["-f"] if follow else []) + [str(s.log_path)]
     os.execv("/usr/bin/tail", args)
 
@@ -1739,6 +1790,9 @@ def agent_logs(follow: bool = typer.Option(False, "-f", "--follow")):
     from . import agent
     if not agent.LOG_FILE.exists():
         die("No agent log yet.")
+    if platform.IS_WIN or not os.path.exists("/usr/bin/tail"):
+        platform.tail_file(agent.LOG_FILE, lines=40, follow=follow)
+        return
     os.execv("/usr/bin/tail", ["tail", "-n", "40"] + (["-f"] if follow else []) + [str(agent.LOG_FILE)])
 
 

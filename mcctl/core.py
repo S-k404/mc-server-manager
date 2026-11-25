@@ -1,7 +1,6 @@
 """Shared paths, reporting, settings, HTTP helpers, and the Server model."""
 import contextlib
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -103,7 +102,7 @@ def file_lock(path, what, wait=10.0, label="this"):
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                platform.lock_fd(fd, blocking=False)
                 break
             except OSError as e:
                 if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
@@ -124,6 +123,8 @@ def file_lock(path, what, wait=10.0, label="this"):
             with contextlib.suppress(OSError):
                 os.ftruncate(fd, 0)
     finally:
+        with contextlib.suppress(OSError):
+            platform.unlock_fd(fd)
         os.close(fd)
 
 
@@ -135,11 +136,11 @@ def lock_busy(path):
     fd = os.open(path, os.O_RDWR)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            platform.lock_fd(fd, blocking=False)
         except OSError:
             h = _holder(path)
             return h.get("what") or "something"
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        platform.unlock_fd(fd)
         return None
     finally:
         os.close(fd)
@@ -427,11 +428,14 @@ class Server:
         return f"minecraftvps-{self.name}"
 
     def up(self, sessions=None):
-        """Process alive: the tmux session exists, or the container is running/restarting.
+        """Process alive: the tmux session (or Windows process) exists, or the container is running/restarting.
         `sessions` (from session_names()) lets a caller that checks many servers share one tmux call."""
         if self.docker:
             from . import container as dk
             return dk.state(self.container) in ("running", "restarting")
+        if platform.IS_WIN and sessions is None:
+            from . import winrunner
+            return winrunner.is_running(self)
         return self.session in (sessions if sessions is not None else recent_session_names())
 
     def listening(self, timeout=0.5):
@@ -484,6 +488,9 @@ class Server:
     def java_pid(self):
         if self.docker:
             return None  # the process lives in the container's own PID namespace; see resources.py
+        if platform.IS_WIN:
+            from . import winrunner
+            return winrunner.java_pid(self)
         out = tmux("list-panes", "-t", f"={self.session}:", "-F", "#{pane_pid}", capture=True).stdout.split()
         if not out:
             return None
@@ -542,6 +549,10 @@ class Server:
             from . import container as dk
             dk.send_stdin(self.container, command)
             return
+        if platform.IS_WIN:
+            from . import winrunner
+            winrunner.send_command(self, command)
+            return
         tmux("send-keys", "-t", f"={self.session}:", "-l", command)
         tmux("send-keys", "-t", f"={self.session}:", "Enter")
 
@@ -553,9 +564,13 @@ class Server:
                 # Minecraft shares one RCON output buffer between connections, so commands from
                 # different mc processes must take turns or their replies get mixed together.
                 self.state_dir.mkdir(exist_ok=True)
-                with open(self.state_dir / "rcon.lock", "w") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                    return client.command(command)
+                with open(self.state_dir / "rcon.lock", "w+") as lock:
+                    platform.lock_fd(lock.fileno(), blocking=True)
+                    try:
+                        return client.command(command)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            platform.unlock_fd(lock.fileno())
             except RconError as e:
                 if os.environ.get("MC_DEBUG"):
                     print(f"[debug] RCON failed for {command!r}: {e}; using console", flush=True)

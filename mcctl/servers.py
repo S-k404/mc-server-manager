@@ -42,6 +42,12 @@ def start(s, wait=True):
             warn(f"Couldn't update the voice chat address: {e}")
         if s.docker:
             launch_container(s)
+        elif platform.IS_WIN:
+            from . import winrunner
+            java = provision.ensure_java(inst.java_major)
+            (s.state_dir / "started").write_text(str(time.time()))
+            (s.state_dir / "exit").unlink(missing_ok=True)
+            winrunner.spawn_server(s, s.launch_argv(java))
         else:
             java = provision.ensure_java(inst.java_major)
             (s.state_dir / "started").write_text(str(time.time()))
@@ -106,6 +112,9 @@ def kill(s):
         return ok(f"'{s.name}' is not running.")
     if s.docker:
         dk.remove(s.container)  # rm -f: stops it for good, so the restart policy can't bring it back
+    elif platform.IS_WIN:
+        from . import winrunner
+        winrunner.kill_process(s)
     else:
         tmux("kill-session", "-t", f"={s.session}")
     events.add(s.name, "kill", "force-stopped")

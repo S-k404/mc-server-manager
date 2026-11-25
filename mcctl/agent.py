@@ -4,7 +4,6 @@ Runs as a launchd LaunchAgent (`mc agent install`) and loops every TICK seconds.
 is driven by fields in each server's instance.json (autostart, keep_alive, schedules), so the CLI
 and dashboard configure it simply by changing settings.
 """
-import fcntl
 import json
 import os
 import plistlib
@@ -289,9 +288,9 @@ def next_delay():
     try:
         if setting("vpn_desired"):
             return TICK
-        names = session_names()
+        names = set() if platform.IS_WIN else session_names()
         for s in all_servers():
-            if s.up(names) or s.inst.desired == "running":
+            if s.up(names if not platform.IS_WIN else None) or s.inst.desired == "running":
                 return TICK
     except Exception:
         return TICK
@@ -299,11 +298,11 @@ def next_delay():
 
 
 def run_forever():
-    """Entry point for launchd. Holds a lock so only one agent runs."""
-    lock = open(ROOT / ".mc-agent.lock", "w")
+    """Entry point for launchd / Task Scheduler. Holds a lock so only one agent runs."""
+    lock = open(ROOT / ".mc-agent.lock", "w+")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        platform.lock_fd(lock.fileno(), blocking=False)
+    except (BlockingIOError, PermissionError, OSError):
         print("mc agent is already running.", file=sys.stderr)
         sys.exit(0)
     log("agent started")
@@ -352,9 +351,18 @@ def _remove_legacy():
     return found
 
 
+WIN_TASK_NAME = "mc-server-manager-agent"
+
+
+def _schtasks(*args):
+    return subprocess.run(["schtasks", *args], capture_output=True, text=True)
+
+
 def agent_installed():
     if platform.IS_MAC:
         return PLIST.exists() or any(plist.exists() for _, plist in legacy_plists())
+    if platform.IS_WIN:
+        return _schtasks("/Query", "/TN", WIN_TASK_NAME).returncode == 0
     return UNIT.exists()
 
 
@@ -366,6 +374,9 @@ def agent_running():
     if platform.IS_MAC:
         r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{_launchd_label()}"], capture_output=True, text=True)
         return r.returncode == 0 and "state = running" in r.stdout
+    if platform.IS_WIN:
+        r = _schtasks("/Query", "/TN", WIN_TASK_NAME, "/FO", "LIST")
+        return r.returncode == 0 and "Running" in r.stdout
     return _systemctl("is-active", UNIT_NAME).stdout.strip() == "active"
 
 
@@ -384,6 +395,9 @@ def launchd_last_exit():
 
 
 def python_bin():
+    if platform.IS_WIN:
+        win_py = ROOT / ".venv" / "Scripts" / "python.exe"
+        return str(win_py if win_py.exists() else Path(sys.executable))
     py = ROOT / ".venv" / "bin" / "python3.14"
     return str(py if py.exists() else ROOT / ".venv" / "bin" / "python")
 
@@ -416,7 +430,20 @@ def install_systemd():
     info("  Turn things on per server: mc set autostart on | mc set keep_alive on | mc schedule backup 6h")
 
 
+def install_windows_task():
+    LOG_FILE.parent.mkdir(exist_ok=True)
+    cmd = f'"{python_bin()}" -m mcctl agent run'
+    r = _schtasks("/Create", "/F", "/SC", "ONLOGON", "/TN", WIN_TASK_NAME, "/TR", cmd)
+    if r.returncode != 0:
+        die(f"schtasks refused to register the agent: {(r.stderr or r.stdout).strip()}")
+    _schtasks("/Run", "/TN", WIN_TASK_NAME)
+    ok("Background agent installed as a Windows Task Scheduler job (runs at logon).")
+    info("  Turn things on per server: mc set autostart on | mc set keep_alive on | mc schedule backup 6h")
+
+
 def install():
+    if platform.IS_WIN:
+        return install_windows_task()
     if not platform.IS_MAC:
         return install_systemd()
     LOG_FILE.parent.mkdir(exist_ok=True)
@@ -458,6 +485,9 @@ def uninstall():
         subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
         PLIST.unlink(missing_ok=True)
         _remove_legacy()
+    elif platform.IS_WIN:
+        _schtasks("/End", "/TN", WIN_TASK_NAME)
+        _schtasks("/Delete", "/F", "/TN", WIN_TASK_NAME)
     else:
         _systemctl("disable", "--now", UNIT_NAME)
         UNIT.unlink(missing_ok=True)
