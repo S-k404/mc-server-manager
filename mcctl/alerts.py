@@ -130,11 +130,7 @@ def set_webhook(url):
         return core.ok("Discord webhook removed.")
     if not webhook_ok(url):
         die("That isn't a Discord webhook URL (https://discord.com/api/webhooks/...).")
-    save_setting("webhook_url", url)
-    try:
-        core.SETTINGS_FILE.chmod(0o600)               # the URL is a secret
-    except OSError:
-        pass
+    save_setting("webhook_url", url)                  # save_setting keeps a file holding it owner-only
     core.ok("Discord webhook saved (it is never shown again). Try it: mc alerts test")
 
 

@@ -108,7 +108,7 @@ def check(s):
     metas = moddoctor.scan(s) if s.mods_dir.exists() else []
     items = []
     for p in config_files(s):
-        rel = str(p.relative_to(s.dir))
+        rel = p.relative_to(s.dir).as_posix()            # "config/x.json" on Windows too: fix() builds the backup's name from it
         mod = owner(p, root, metas)
         problem = parse_error(p)
         if problem:

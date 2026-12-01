@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from mcctl import agent, atomic, backups, cli, config, core, errlog, players, servers, uuidmigrate
+from mcctl import agent, atomic, backups, cli, config, core, errlog, platform, players, servers, uuidmigrate, winrunner
 from mcctl.core import Busy, Fail
 
 REPO = Path(__file__).resolve().parent.parent
@@ -128,12 +128,13 @@ def test_two_updates_to_one_server_never_lose_a_field(make_server, monkeypatch):
 # ---------- 2. one operation at a time ----------
 def test_the_lock_is_reentrant_and_records_who_holds_it(make_server):
     s = make_server()
+    lock = platform.lock_path(s.dir / ".mc-lock", core.ROOT)
     with s.op_lock("restarting"):
         with s.op_lock("stopping"):                                          # stop() inside restart(), backup() inside stop()
-            holder = json.loads((s.dir / ".mc-lock").read_text())
+            holder = json.loads(lock.read_text())
             assert holder["what"] == "restarting" and holder["pid"] == os.getpid()
         assert s.busy() is None                                              # the holder itself is never told it is busy
-    assert (s.dir / ".mc-lock").read_text() == ""
+    assert lock.read_text() == ""
 
 
 def test_a_second_process_waits_then_is_told_what_is_running(make_server, holders):
@@ -214,10 +215,11 @@ def test_starting_holds_the_lock_to_launch_but_not_while_waiting_for_the_server(
     monkeypatch.setattr(core.Server, "ensure_rcon", lambda self, others=(): None)
     monkeypatch.setattr(core.Server, "listening", lambda self, timeout=0.5: False)
 
-    def tmux(*args, **kw):
+    def launch(*args, **kw):
         seen["launching"] = str(s.dir / ".mc-lock") in core._held.__dict__.get("locks", {})
         state["up"] = True
-    monkeypatch.setattr(servers, "tmux", tmux)
+    monkeypatch.setattr(servers, "tmux", launch)
+    monkeypatch.setattr(winrunner, "spawn_server", launch)                  # what start() calls on Windows, which has no tmux
 
     def sleep(seconds):
         seen["waiting"] = str(s.dir / ".mc-lock") in core._held.__dict__.get("locks", {})
@@ -506,12 +508,13 @@ def test_lock_files_are_hidden_from_the_file_browser_and_left_out_of_clones(make
     (s.dir / "mods").mkdir()
     (s.dir / "mods" / "a.jar").write_bytes(b"x")
     assert {".mc-lock", ".mc-config.lock"} <= files.HIDDEN_NAMES
-    assert (s.dir / ".mc-lock").exists() and (s.dir / ".mc-config.lock").exists()
-    (s.dir / ".mc-lock").write_text("marker-lock")
+    assert all(platform.lock_path(s.dir / name, core.ROOT).exists() for name in (".mc-lock", ".mc-config.lock"))
+    (s.dir / ".mc-lock").write_text("marker-lock")                         # (an older mc left these in the folder on Windows too)
     (s.dir / ".mc-config.lock").write_text("marker-config")
     servers.clone(s.name, "pytest-copy", port=25577)
     copy = core.Server("pytest-copy")
     assert (copy.dir / "mods" / "a.jar").exists()                          # the real content came along
     assert not (copy.dir / ".mc-lock").exists()                            # the source's operation lock did not
     # the copy makes its own settings lock when it saves its settings, but the source's contents never travelled
-    assert "marker" not in (copy.dir / ".mc-config.lock").read_text()
+    copied = copy.dir / ".mc-config.lock"
+    assert not copied.exists() or "marker" not in copied.read_text()

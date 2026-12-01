@@ -16,7 +16,7 @@ def test_mcctl_source_and_stylesheet_are_ascii():
     for path in sorted(SOURCE.rglob("*")):
         if path.suffix not in (".py", ".tcss"):
             continue
-        for number, line in enumerate(path.read_text().splitlines(), 1):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             bad += [f"{path.relative_to(SOURCE.parent)}:{number}: U+{ord(ch):04X} {ch!r}" for ch in line if not allowed(ch)]
     assert not bad, f"{len(bad)} character(s) outside ASCII and box-drawing; first few:\n" + "\n".join(bad[:8])
 

@@ -349,7 +349,7 @@ def rename(name, new):
     if s.docker:
         dk.remove(s.container)  # the exited container is named after the old server and mounts the old folder
     old_backups = s.backups_dir
-    with s.op_lock("renaming"):                  # the lock file moves with the folder; our open handle stays valid
+    with s.op_lock("renaming"):                  # stays held while the folder moves (see platform.lock_path)
         shutil.move(str(s.dir), str(SERVERS / new))
         if old_backups.exists():
             shutil.move(str(old_backups), str(kept))

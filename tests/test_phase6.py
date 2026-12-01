@@ -1,8 +1,6 @@
 """Phase 6: the status bar's network end, the first-run question, the VPN's exit city, and the latency shown next to the address."""
 import asyncio
 import json
-import os
-import stat
 import time
 
 import pytest
@@ -31,11 +29,11 @@ def text_of(segments):
 
 
 # ---------- the exit city ----------
-def test_setup_saves_a_city_next_to_the_country_and_keeps_it(tmp_path):
+def test_setup_saves_a_city_next_to_the_country_and_keeps_it(tmp_path, assert_owner_only):
     vpn.setup(KEY, "Netherlands", "Amsterdam")
     text = vpn.ENV_FILE.read_text()
     assert "SERVER_COUNTRIES=Netherlands\n" in text and "SERVER_CITIES=Amsterdam\n" in text and "WIREGUARD_PRIVATE_KEY=" + KEY in text
-    assert stat.S_IMODE(os.stat(vpn.ENV_FILE).st_mode) == 0o600
+    assert_owner_only(vpn.ENV_FILE)
     assert vpn.place() == ("Netherlands", "Amsterdam")
     vpn.setup(KEY)                                                   # nothing said: what was chosen stays
     assert vpn.place() == ("Netherlands", "Amsterdam")
@@ -88,13 +86,13 @@ def test_ordinary_and_non_english_place_names_are_accepted():
     assert vpn._clean_place("  New    Delhi ", "city") == "New Delhi"
 
 
-def test_set_place_changes_only_the_place_and_needs_a_saved_key():
+def test_set_place_changes_only_the_place_and_needs_a_saved_key(assert_owner_only):
     with pytest.raises(Fail, match="mc vpn setup"):
         vpn.set_place(None, "Rotterdam")
     vpn.setup(KEY, "Netherlands", "Amsterdam")
     assert vpn.set_place(None, "Rotterdam") == ("Netherlands", "Rotterdam")
     assert "WIREGUARD_PRIVATE_KEY=" + KEY in vpn.ENV_FILE.read_text()
-    assert stat.S_IMODE(os.stat(vpn.ENV_FILE).st_mode) == 0o600
+    assert_owner_only(vpn.ENV_FILE)
     assert vpn.set_place("Germany", None) == ("Germany", "Rotterdam")  # a city is kept unless it is changed on purpose
     assert vpn.set_place(None, "any") == ("Germany", None)
 

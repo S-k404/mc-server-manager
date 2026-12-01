@@ -1,6 +1,7 @@
 """The launchd job has a neutral name; an agent installed under its earlier, login-named label is moved, never doubled."""
 import plistlib
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,8 @@ def mac(tmp_path, monkeypatch):
     launch = tmp_path / "LaunchAgents"
     launch.mkdir()
     monkeypatch.setattr(platform, "IS_MAC", True)
+    monkeypatch.setattr(platform, "IS_WIN", False)
+    monkeypatch.setattr(agent.os, "getuid", lambda: 501, raising=False)    # launchctl targets gui/<uid>; Windows has no getuid
     monkeypatch.setattr(agent, "LAUNCH_DIR", launch)
     monkeypatch.setattr(agent, "PLIST", launch / f"{agent.LABEL}.plist")
     monkeypatch.setattr(agent, "LEGACY_LABELS", (OLD,))
@@ -35,7 +38,7 @@ def mac(tmp_path, monkeypatch):
 
 
 def verbs(calls):
-    return [(c[1], c[2].rsplit("/", 1)[-1] if c[1] != "bootstrap" else c[3].rsplit("/", 1)[-1]) for c in calls]
+    return [(c[1], Path(c[3]).name if c[1] == "bootstrap" else c[2].rsplit("/", 1)[-1]) for c in calls]
 
 
 def test_the_label_names_nobody():

@@ -232,12 +232,12 @@ TAIL_BYTES = 512 * 1024   # a long-running server's latest.log can be huge; the 
 
 
 def tail_text(path, nbytes=TAIL_BYTES):
-    """The last `nbytes` of a text file, starting on a line boundary."""
+    """The last `nbytes` of a text file, starting on a line boundary, with LF line ends (Minecraft on Windows writes CRLF)."""
     with open(path, "rb") as f:
         size = f.seek(0, 2)
         start = max(0, size - nbytes)
         f.seek(start)
-        data = f.read().decode(errors="replace")
+        data = f.read().decode(errors="replace").replace("\r\n", "\n")
     return data.split("\n", 1)[1] if start and "\n" in data else data
 
 

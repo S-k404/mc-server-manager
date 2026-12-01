@@ -1,7 +1,10 @@
 """Point mcctl at a throwaway MC_HOME before it is imported, and give tests fake servers."""
+import getpass
 import json
 import os
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -52,6 +55,19 @@ def clean_home():
     for f in (".mc-settings.json", ".mc-events.jsonl", ".mc-metrics.jsonl", ".mc-voice.json"):
         (HOME / f).unlink(missing_ok=True)
     yield
+
+
+@pytest.fixture
+def assert_owner_only():
+    """A file holding a secret is readable by its owner alone: mode 600, or on Windows an access list with one entry, this user."""
+    def check(path):
+        if sys.platform != "win32":
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+            return
+        listing = subprocess.run(["icacls", str(path)], capture_output=True, text=True, check=True).stdout
+        entries = [ln.strip() for ln in listing.split("\n\n")[0].replace(str(path), "", 1).splitlines() if ln.strip()]
+        assert len(entries) == 1 and entries[0].lower().endswith(f"\\{getpass.getuser().lower()}:(f)"), listing
+    return check
 
 
 @pytest.fixture

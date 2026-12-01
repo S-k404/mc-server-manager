@@ -80,7 +80,7 @@ def test_vpn_address_lost_changed_and_back(monkeypatch):
     assert alerts.check_vpn({}, 99999, "x") == []
 
 
-def test_webhook_url_must_be_discord_and_is_stored_owner_only():
+def test_webhook_url_must_be_discord_and_is_stored_owner_only(assert_owner_only):
     for bad in ("", "http://discord.com/api/webhooks/1/x", "https://evil.example/hook", "ftp://discord.com/x"):
         assert not alerts.webhook_ok(bad)
     assert alerts.webhook_ok("https://discord.com/api/webhooks/1/abc")
@@ -88,7 +88,9 @@ def test_webhook_url_must_be_discord_and_is_stored_owner_only():
         alerts.set_webhook("https://evil.example/hook")
     alerts.set_webhook("https://discord.com/api/webhooks/1/abc")
     assert core.setting("webhook_url").endswith("/abc")
-    assert oct(core.SETTINGS_FILE.stat().st_mode & 0o777) == "0o600"
+    assert_owner_only(core.SETTINGS_FILE)
+    core.save_setting("default", "pytest-a")                       # a later, unrelated save keeps it that way
+    assert_owner_only(core.SETTINGS_FILE)
     alerts.set_webhook("off")
     assert core.setting("webhook_url") is None
 

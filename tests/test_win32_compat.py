@@ -1,9 +1,13 @@
 """Cross-platform and Windows 11 compatibility tests for mcctl."""
 import io
 import json
+import os
+import shutil
 import subprocess
 import types
 import zipfile
+
+import pytest
 
 from mcctl import agent, core, platform, provision, servers, winrunner
 
@@ -119,3 +123,50 @@ def test_windows_schtasks_agent_management(tmp_path, monkeypatch):
     agent.uninstall()
     verbs = [c[1] for c in calls if c[0] == "schtasks"]
     assert "/Create" in verbs and "/Query" in verbs and "/Delete" in verbs
+
+
+def test_the_lock_file_is_outside_the_folder_that_delete_and_rename_move(make_server, monkeypatch):
+    """Windows can't move a folder with an open file in it."""
+    monkeypatch.setattr(platform, "IS_WIN", True)
+    s = make_server()
+    lock = platform.lock_path(s.dir / ".mc-lock", core.ROOT)
+    assert lock.parent == core.ROOT / ".mc-locks"
+    with s.op_lock("renaming"):
+        assert not (s.dir / ".mc-lock").exists()
+        assert json.loads(lock.read_text())["what"] == "renaming"
+    shutil.rmtree(s.dir)
+    with pytest.raises(core.Fail, match="doesn't exist any more"):         # the lock file still opens: the folder is checked too
+        with s.op_lock("stopping"):
+            pass
+
+
+def test_windows_locks_a_byte_past_the_note_of_who_holds_it(tmp_path, monkeypatch):
+    seen = []
+    fake = types.SimpleNamespace(LK_LOCK=1, LK_NBLCK=2, LK_UNLCK=0,
+                                 locking=lambda fd, mode, n: seen.append((os.lseek(fd, 0, os.SEEK_CUR), mode, n)))
+    monkeypatch.setattr(platform, "fcntl", None)
+    monkeypatch.setattr(platform, "msvcrt", fake)
+    fd = os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        platform.lock_fd(fd)
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0                           # the holder's note is written from the start
+        platform.unlock_fd(fd)
+    finally:
+        os.close(fd)
+    assert seen == [(platform.WIN_LOCK_BYTE, 2, 1), (platform.WIN_LOCK_BYTE, 0, 1)]
+
+
+def test_a_secret_file_gets_a_one_user_access_list(tmp_path, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b'"pc\\someone","S-1-5-21-1-2-3-1001"\r\n', b"")
+    monkeypatch.setattr(platform, "IS_WIN", True)
+    monkeypatch.setattr(platform.subprocess, "run", run)
+    platform._windows_sid.cache_clear()
+    try:
+        assert platform.make_private(tmp_path / "vpn.env") is True
+    finally:
+        platform._windows_sid.cache_clear()
+    assert calls[-1][1:] == [str(tmp_path / "vpn.env"), "/inheritance:r", "/grant:r", "*S-1-5-21-1-2-3-1001:F"]

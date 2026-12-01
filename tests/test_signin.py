@@ -1,8 +1,6 @@
 """Sign-in reachability (`mc net auth`) and the launcher sign-in proxy that runs inside the Docker VPN. Offline."""
 import asyncio
-import os
 import socket
-import stat
 import threading
 
 import pytest
@@ -169,11 +167,11 @@ def test_doctor_reports_the_sign_in_proxy(make_server, monkeypatch):
 
 
 # ---------- the proxy inside the VPN container ----------
-def test_proxy_password_is_made_once_and_kept_owner_only():
+def test_proxy_password_is_made_once_and_kept_owner_only(assert_owner_only):
     assert not vpn.PROXY_FILE.exists() and vpn.proxy_info()["password"] is None   # reading never creates it
     first = vpn._proxy_password()
     assert len(first) >= 20 and vpn._proxy_password() == first
-    assert stat.S_IMODE(os.stat(vpn.PROXY_FILE).st_mode) == 0o600
+    assert_owner_only(vpn.PROXY_FILE)
     text = vpn.PROXY_FILE.read_text()
     assert f"HTTPPROXY_USER={vpn.PROXY_USER}\n" in text and f"HTTPPROXY_PASSWORD={first}\n" in text
     assert vpn.proxy_info()["url"] == f"http://mc:{first}@127.0.0.1:8888"
