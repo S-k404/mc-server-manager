@@ -5,9 +5,21 @@ import json
 import os
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 from . import platform
+
+
+def _replace(tmp, path):
+    """os.replace. Windows refuses it (PermissionError) while a reader or the virus scanner has the target open, which passes in a moment."""
+    for attempt in range(40):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:
+            if not platform.IS_WIN or attempt == 39:
+                raise
+            time.sleep(0.05)
 
 
 def write_atomic(path, data, mode=None):
@@ -28,7 +40,7 @@ def write_atomic(path, data, mode=None):
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)

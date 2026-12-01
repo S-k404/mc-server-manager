@@ -74,6 +74,27 @@ def test_atomic_write_replaces_whole_files_and_leaves_nothing_behind(tmp_path):
     assert sorted(f.name for f in tmp_path.iterdir()) == ["a.json", "secret"]     # no temp files left
 
 
+def test_a_write_waits_out_a_reader_on_windows_and_only_there(tmp_path, monkeypatch):
+    p = tmp_path / "s.json"
+    real, refused = os.replace, []
+
+    def replace(a, b):
+        if len(refused) < 3:
+            refused.append(1)
+            raise PermissionError(13, "Access is denied")
+        return real(a, b)
+    monkeypatch.setattr(atomic.os, "replace", replace)
+    monkeypatch.setattr(atomic.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(platform, "IS_WIN", True)
+    core.write_json_atomic(p, {"x": 1})
+    assert json.loads(p.read_text()) == {"x": 1} and len(refused) == 3         # refused three times, then went through
+    refused.clear()
+    monkeypatch.setattr(platform, "IS_WIN", False)
+    with pytest.raises(PermissionError):                                       # anywhere else that is a real error
+        core.write_json_atomic(p, {"x": 2})
+    assert [f.name for f in tmp_path.iterdir()] == ["s.json"]
+
+
 def test_a_failed_write_keeps_the_old_file_and_cleans_up(tmp_path, monkeypatch):
     p = tmp_path / "ops.json"
     p.write_text('["old"]')
