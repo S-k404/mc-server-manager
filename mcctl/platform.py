@@ -75,13 +75,18 @@ def _windows_lock(fd, mode):
 
 
 def lock_fd(fd, blocking=False):
-    """Acquire an exclusive lock on file descriptor `fd`."""
+    """Acquire an exclusive lock on file descriptor `fd`. Held by someone else: `blocking` waits for it, otherwise OSError."""
     if fcntl is not None:
         flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
         fcntl.flock(fd, flags)
         return
-    if msvcrt is not None:
-        _windows_lock(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK)
+    while msvcrt is not None:
+        try:
+            return _windows_lock(fd, msvcrt.LK_NBLCK)
+        except PermissionError:              # held. msvcrt's own blocking mode (LK_LOCK) gives up after ten tries a second apart
+            if not blocking:
+                raise
+            time.sleep(0.05)
 
 
 def unlock_fd(fd):

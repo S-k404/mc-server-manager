@@ -437,11 +437,11 @@ class Server:
 
     def up(self, sessions=None):
         """Process alive: the tmux session (or Windows process) exists, or the container is running/restarting.
-        `sessions` (from session_names()) lets a caller that checks many servers share one tmux call."""
+        `sessions` (from session_names()) lets a caller that checks many servers share one tmux call. Windows has no tmux and ignores it."""
         if self.docker:
             from . import container as dk
             return dk.state(self.container) in ("running", "restarting")
-        if platform.IS_WIN and sessions is None:
+        if platform.IS_WIN:
             from . import winrunner
             return winrunner.is_running(self)
         return self.session in (sessions if sessions is not None else recent_session_names())

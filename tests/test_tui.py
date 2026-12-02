@@ -613,6 +613,8 @@ def test_a_running_windows_server_is_not_shown_as_stopped(make_server, monkeypat
     import time
     from pathlib import Path
 
+    import psutil
+
     from mcctl import platform, winrunner
 
     monkeypatch.setattr(platform, "IS_MAC", False)
@@ -622,7 +624,8 @@ def test_a_running_windows_server_is_not_shown_as_stopped(make_server, monkeypat
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     s = make_server("pytest-win", port=port)
-    winrunner.spawn_server(s, [sys.executable, "-c", "import time; time.sleep(120)", "java"])     # stands in for the server
+    server = [sys.executable, "-c", "import time; time.sleep(120)", "java"]                           # stands in for the server
+    runner = psutil.Process(winrunner.spawn_server(s, server))
     try:
         for _ in range(300):
             if winrunner.is_running(s):
@@ -638,4 +641,6 @@ def test_a_running_windows_server_is_not_shown_as_stopped(make_server, monkeypat
                 assert "STARTING" in str(app.query_one("#statusbar").content)
         run(go())
     finally:
+        processes = [runner, *runner.children(recursive=True)]
         winrunner.kill_process(s)
+        psutil.wait_procs(processes, timeout=30)       # Windows keeps the server's folder locked until they are gone

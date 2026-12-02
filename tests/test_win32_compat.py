@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -240,6 +241,27 @@ def test_the_registered_task_command_starts_the_agent_from_a_system_folder(tmp_p
         proc.wait()
 
 
+def test_the_task_scheduler_launcher_lets_the_agent_start_a_server(make_server, monkeypatch):
+    """The agent starts a native server through `python -m mcctl.winrunner`, run in the server's folder, which finds mcctl only
+    through the PYTHONPATH it inherits."""
+    for name in ("PYTHONPATH", "MC_HOME"):
+        monkeypatch.setenv(name, "")                 # so that monkeypatch puts back what was there before the launcher set it
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(sys, "argv", [str(REPO / "mc_agent.py")])
+    s = make_server()
+    asked, runners = [], []
+
+    def instead_of_the_agent(module, **kwargs):
+        asked.append((module, sys.argv[1:], os.environ["MC_HOME"]))
+        runners.append(psutil.Process(winrunner.spawn_server(s, [sys.executable, "-c", "pass"])))     # how the agent starts a server
+
+    monkeypatch.setattr(runpy, "run_module", instead_of_the_agent)
+    runpy.run_path(str(REPO / "mc_agent.py"), run_name="__main__")
+    assert asked == [("mcctl", ["agent", "run"], str(REPO))]
+    runners[0].wait(30)
+    assert (s.state_dir / "exit").read_text() == "0", "the server runner never ran"
+
+
 @pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
                     reason="registers a real scheduled task: only on a throwaway CI runner")
 def test_task_scheduler_itself_starts_and_stops_the_agent(tmp_path_factory, monkeypatch):
@@ -256,6 +278,28 @@ def test_task_scheduler_itself_starts_and_stops_the_agent(tmp_path_factory, monk
         agent._schtasks("/Delete", "/F", "/TN", agent.WIN_TASK_NAME)
         for p in processes_from(app):
             p.kill()
+
+
+def test_a_blocking_windows_lock_keeps_trying_until_it_gets_it(tmp_path, monkeypatch):
+    held = [True] * 25                                       # the holder keeps it for 25 tries
+
+    def locking(fd, mode, n):
+        for _ in range(10 if mode == 1 else 1):              # as msvcrt: LK_LOCK tries ten times, LK_NBLCK once
+            if not (held and held.pop()):
+                return
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(platform, "fcntl", None)
+    monkeypatch.setattr(platform, "msvcrt", types.SimpleNamespace(LK_LOCK=1, LK_NBLCK=2, LK_UNLCK=0, locking=locking))
+    monkeypatch.setattr(platform.time, "sleep", lambda seconds: None)
+    fd = os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        with pytest.raises(PermissionError):                 # not blocking: says so at once
+            platform.lock_fd(fd)
+        platform.lock_fd(fd, blocking=True)
+    finally:
+        os.close(fd)
+    assert not held
 
 
 HOLD_THE_LOCK = """

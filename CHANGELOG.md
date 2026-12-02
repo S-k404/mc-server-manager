@@ -33,3 +33,7 @@ The first public version: a command line and a dashboard for running Minecraft s
 ### Fixed
 - **Windows.** `mc delete` and `mc rename` move the server's folder instead of failing half way, a busy server says what it is busy
   with, `mc mods config --fix` handles configs in sub-folders, and secret files are closed to other users.
+- **Windows, running servers.** The dashboard shows a running native server as running instead of stopped, and a console command
+  waiting its turn keeps waiting instead of failing after about 10 seconds.
+- **Windows, the background agent.** The task that `mc agent install` registers can now find mcctl and your servers. If you installed
+  the agent before, run `mc agent install` again.
