@@ -2,14 +2,55 @@
 import io
 import json
 import os
+import runpy
+import shlex
 import shutil
 import subprocess
+import sys
+import time
 import types
 import zipfile
+from pathlib import Path
 
+import psutil
 import pytest
 
 from mcctl import agent, core, platform, provision, servers, winrunner
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def a_copy_of_mc(folder):
+    """mc's code as a clone has it, so that an agent started for real keeps its files out of this checkout."""
+    shutil.copytree(REPO / "mcctl", folder / "mcctl", ignore=shutil.ignore_patterns("__pycache__"))
+    for script in REPO.glob("*.py"):
+        shutil.copy(script, folder)
+    return folder
+
+
+def wait_for(condition, seconds=60):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def agent_started(app):
+    log = app / "logs" / "agent.log"
+    return log.exists() and "agent started" in log.read_text(errors="replace")
+
+
+def processes_from(folder):
+    return [p for p in psutil.process_iter(["cmdline"]) if any(str(folder) in a for a in p.info["cmdline"] or [])]
+
+
+def windows_agent_in(app, monkeypatch):
+    monkeypatch.setattr(agent.platform, "IS_MAC", False)
+    monkeypatch.setattr(agent.platform, "IS_WIN", True)
+    monkeypatch.setattr(agent, "ROOT", app)
+    monkeypatch.setattr(agent, "LOG_FILE", app / "logs" / "agent.log")
 
 
 def test_platform_windows_helpers(tmp_path, monkeypatch):
@@ -170,3 +211,117 @@ def test_a_secret_file_gets_a_one_user_access_list(tmp_path, monkeypatch):
     finally:
         platform._windows_sid.cache_clear()
     assert calls[-1][1:] == [str(tmp_path / "vpn.env"), "/inheritance:r", "/grant:r", "*S-1-5-21-1-2-3-1001:F"]
+
+
+def test_the_registered_task_command_starts_the_agent_from_a_system_folder(tmp_path, monkeypatch):
+    """Task Scheduler runs the command in a system folder with none of what mc.cmd sets (no PYTHONPATH, no MC_HOME), and mcctl is
+    not installed in .venv. This takes the command mc registers and runs it that way, for real."""
+    app = a_copy_of_mc(tmp_path / "my mc")
+    windows_agent_in(app, monkeypatch)
+    registered = []
+    monkeypatch.setattr(agent, "_schtasks", lambda *args: registered.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
+    agent.install_windows_task()
+    create = next(args for args in registered if args[0] == "/Create")
+    command = create[create.index("/TR") + 1]
+    argv = command if sys.platform == "win32" else [a.strip('"') for a in shlex.split(command, posix=False)]
+
+    elsewhere = tmp_path / "System32"
+    elsewhere.mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "MC_HOME")}
+    output = tmp_path / "output.txt"
+    with output.open("w") as out:
+        proc = subprocess.Popen(argv, cwd=elsewhere, env=env, stdout=out, stderr=out)
+    try:
+        wait_for(lambda: agent_started(app) or proc.poll() is not None)
+        assert agent_started(app), f"{command}\n{output.read_text(errors='replace')}"
+    finally:
+        if proc.poll() is None:
+            for p in [*psutil.Process(proc.pid).children(recursive=True), proc]:
+                p.kill()
+        proc.wait()
+
+
+def test_the_task_scheduler_launcher_lets_the_agent_start_a_server(make_server, monkeypatch):
+    """The agent starts a native server through `python -m mcctl.winrunner`, run in the server's folder, which finds mcctl only
+    through the PYTHONPATH it inherits."""
+    for name in ("PYTHONPATH", "MC_HOME"):
+        monkeypatch.setenv(name, "")                 # so that monkeypatch puts back what was there before the launcher set it
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(sys, "argv", [str(REPO / "mc_agent.py")])
+    s = make_server()
+    asked, runners = [], []
+
+    def instead_of_the_agent(module, **kwargs):
+        asked.append((module, sys.argv[1:], os.environ["MC_HOME"]))
+        runners.append(psutil.Process(winrunner.spawn_server(s, [sys.executable, "-c", "pass"])))     # how the agent starts a server
+
+    monkeypatch.setattr(runpy, "run_module", instead_of_the_agent)
+    runpy.run_path(str(REPO / "mc_agent.py"), run_name="__main__")
+    assert asked == [("mcctl", ["agent", "run"], str(REPO))]
+    runners[0].wait(30)
+    assert (s.state_dir / "exit").read_text() == "0", "the server runner never ran"
+
+
+@pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
+                    reason="registers a real scheduled task: only on a throwaway CI runner")
+def test_task_scheduler_itself_starts_and_stops_the_agent(tmp_path_factory, monkeypatch):
+    app = a_copy_of_mc(tmp_path_factory.mktemp("a b"))                # a space, and short: /TR takes at most 261 characters
+    windows_agent_in(app, monkeypatch)
+    monkeypatch.setattr(agent, "WIN_TASK_NAME", "mc-pytest-agent")
+    try:
+        agent.install()
+        ran = wait_for(lambda: agent_started(app))
+        assert ran, agent._schtasks("/Query", "/TN", agent.WIN_TASK_NAME, "/V", "/FO", "LIST").stdout
+        agent.uninstall()
+        assert wait_for(lambda: not processes_from(app), 20), "the agent outlived `mc agent uninstall`"
+    finally:
+        agent._schtasks("/Delete", "/F", "/TN", agent.WIN_TASK_NAME)
+        for p in processes_from(app):
+            p.kill()
+
+
+def test_a_blocking_windows_lock_keeps_trying_until_it_gets_it(tmp_path, monkeypatch):
+    held = [True] * 25                                       # the holder keeps it for 25 tries
+
+    def locking(fd, mode, n):
+        for _ in range(10 if mode == 1 else 1):              # as msvcrt: LK_LOCK tries ten times, LK_NBLCK once
+            if not (held and held.pop()):
+                return
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(platform, "fcntl", None)
+    monkeypatch.setattr(platform, "msvcrt", types.SimpleNamespace(LK_LOCK=1, LK_NBLCK=2, LK_UNLCK=0, locking=locking))
+    monkeypatch.setattr(platform.time, "sleep", lambda seconds: None)
+    fd = os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        with pytest.raises(PermissionError):                 # not blocking: says so at once
+            platform.lock_fd(fd)
+        platform.lock_fd(fd, blocking=True)
+    finally:
+        os.close(fd)
+    assert not held
+
+
+HOLD_THE_LOCK = """
+import sys, time
+from mcctl import platform
+f = open(sys.argv[1], "w+")
+platform.lock_fd(f.fileno())
+print("held", flush=True)
+time.sleep(float(sys.argv[2]))
+"""
+
+
+def test_a_blocking_lock_outwaits_a_slow_holder(tmp_path):
+    """The real lock of this system. msvcrt's own blocking mode gives up after ten tries a second apart."""
+    lock = tmp_path / "rcon.lock"
+    holder = subprocess.Popen([sys.executable, "-c", HOLD_THE_LOCK, str(lock), "13"], cwd=REPO, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline() == "held\n"
+        with open(lock, "w+") as f:
+            platform.lock_fd(f.fileno(), blocking=True)
+            platform.unlock_fd(f.fileno())
+    finally:
+        holder.kill()
+        holder.wait()
+

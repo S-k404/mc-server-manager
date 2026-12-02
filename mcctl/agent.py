@@ -432,7 +432,8 @@ def install_systemd():
 
 def install_windows_task():
     LOG_FILE.parent.mkdir(exist_ok=True)
-    cmd = f'"{python_bin()}" -m mcctl agent run'
+    # Task Scheduler gives a program none of what mc.cmd sets, and schtasks can't set it: mc_agent.py does, then runs the agent
+    cmd = f'"{python_bin()}" "{ROOT / "mc_agent.py"}"'
     r = _schtasks("/Create", "/F", "/SC", "ONLOGON", "/TN", WIN_TASK_NAME, "/TR", cmd)
     if r.returncode != 0:
         die(f"schtasks refused to register the agent: {(r.stderr or r.stdout).strip()}")

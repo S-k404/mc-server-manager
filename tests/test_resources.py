@@ -117,6 +117,7 @@ def test_sampling_many_servers_asks_tmux_once_and_caches_slow_lookups(make_serve
             returncode, stdout = 0, "mc-a\nother\n"
         return R()
     monkeypatch.setattr(core, "tmux", fake_tmux)
+    monkeypatch.setattr(platform, "IS_WIN", False)                          # about tmux: Windows has none and never asks it
     names = core.session_names()
     assert names == {"mc-a", "other"} and len(spawned) == 1
     a, b = core.Server("a"), core.Server("b")
