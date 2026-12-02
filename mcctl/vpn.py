@@ -21,7 +21,6 @@ refresh (and cached in tunnel/public.json for the dashboard's invite button).
 """
 import collections
 import json
-import os
 import re
 import secrets
 import socket
@@ -209,10 +208,7 @@ def _proxy_password():
         pass
     password = secrets.token_urlsafe(18)                  # letters, digits, - and _ : safe in env files and proxy URLs
     TUNNEL_DIR.mkdir(exist_ok=True)
-    fd = os.open(PROXY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(f"HTTPPROXY_USER={PROXY_USER}\nHTTPPROXY_PASSWORD={password}\n")
-    os.chmod(PROXY_FILE, 0o600)
+    write_atomic(PROXY_FILE, f"HTTPPROXY_USER={PROXY_USER}\nHTTPPROXY_PASSWORD={password}\n", mode=0o600)
     return password
 
 

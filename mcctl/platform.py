@@ -1,6 +1,8 @@
 """Everything OS-specific lives here, so mcctl runs on macOS, Linux, and Windows 11."""
+import functools
 import os
 import platform as _platform
+import re
 import shutil
 import socket
 import subprocess
@@ -47,6 +49,31 @@ def enable_vt_console():
             pass
 
 
+# Windows byte-range locks are mandatory (nobody else may even read a locked byte), so mc locks one byte far past anything it writes
+# in a lock file: the note saying who holds it stays readable.
+WIN_LOCK_BYTE = 1 << 30
+
+
+def lock_path(path, root):
+    """Where the lock file for `path` really lives. On macOS and Linux that is `path` itself. Windows can't rename a folder while a
+    file in it is open, and `mc delete` and `mc rename` move a server's folder while holding its lock, so there it is kept in
+    `root`/.mc-locks instead."""
+    path = Path(path)
+    if not IS_WIN:
+        return path
+    name = os.path.normcase(os.path.relpath(path, root)).replace("\\", "/").replace("/", "__")
+    return Path(root) / ".mc-locks" / name
+
+
+def _windows_lock(fd, mode):
+    """msvcrt locks from the file position: lock at WIN_LOCK_BYTE, then put the position back at the start, where callers write."""
+    os.lseek(fd, WIN_LOCK_BYTE, os.SEEK_SET)
+    try:
+        msvcrt.locking(fd, mode, 1)
+    finally:
+        os.lseek(fd, 0, os.SEEK_SET)
+
+
 def lock_fd(fd, blocking=False):
     """Acquire an exclusive lock on file descriptor `fd`."""
     if fcntl is not None:
@@ -54,9 +81,7 @@ def lock_fd(fd, blocking=False):
         fcntl.flock(fd, flags)
         return
     if msvcrt is not None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-        msvcrt.locking(fd, mode, 1)
+        _windows_lock(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK)
 
 
 def unlock_fd(fd):
@@ -65,8 +90,40 @@ def unlock_fd(fd):
         fcntl.flock(fd, fcntl.LOCK_UN)
         return
     if msvcrt is not None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        _windows_lock(fd, msvcrt.LK_UNLCK)
+
+
+def make_private(path):
+    """Close `path`, a file holding a secret, to other users. macOS and Linux: mode 600. Windows ignores that mode (chmod there
+    only sets read-only), so the file gets an access list that names this user and inherits nothing from its folder, so a
+    group like Users or Everyone on the folder does not reach it. SYSTEM and Administrators keep the access they had.
+    Returns False if Windows would not do it."""
+    if not IS_WIN:
+        os.chmod(path, 0o600)
+        return True
+    sid = _windows_sid()
+    if not sid:
+        return False
+    try:
+        argv = [_system32("icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"]
+        return subprocess.run(argv, capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+@functools.cache
+def _windows_sid():
+    try:
+        out = subprocess.run([_system32("whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True).stdout
+    except OSError:
+        return None
+    found = re.search(rb"S-1-[0-9-]+", out)
+    return found.group(0).decode() if found else None
+
+
+def _system32(name):
+    """Windows' own tool, not whatever has the same name on PATH (Git for Windows ships another whoami)."""
+    return os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", name)
 
 
 def tail_file(path, lines=40, follow=False):

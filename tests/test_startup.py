@@ -93,6 +93,13 @@ def test_dir_size_adds_every_file_and_ignores_symlinks_and_unreadable_folders(tm
     assert core.dir_size(tmp_path / "missing") == 0
 
 
+@pytest.fixture
+def tmux_backend(monkeypatch):
+    """These ask tmux. Windows has none, so take the tmux branch there too, against the fake subprocess."""
+    monkeypatch.setattr(core.platform, "IS_WIN", False)
+
+
+@pytest.mark.usefixtures("tmux_backend")
 def test_one_tmux_question_serves_a_burst_of_up_calls(make_server, monkeypatch):
     s = make_server("burst")
     asked = []
@@ -106,6 +113,7 @@ def test_one_tmux_question_serves_a_burst_of_up_calls(make_server, monkeypatch):
     assert asked == ["list-sessions"]                                    # not thirty has-session calls
 
 
+@pytest.mark.usefixtures("tmux_backend")
 def test_starting_or_ending_a_session_makes_the_next_question_ask_tmux_again(make_server, monkeypatch):
     s = make_server("burst2")
     asked = []
@@ -117,6 +125,7 @@ def test_starting_or_ending_a_session_makes_the_next_question_ask_tmux_again(mak
     assert asked == ["list-sessions", "kill-session", "list-sessions"]
 
 
+@pytest.mark.usefixtures("tmux_backend")
 def test_the_session_answer_expires(make_server, monkeypatch):
     s = make_server("burst3")
     asked = []
@@ -128,6 +137,7 @@ def test_the_session_answer_expires(make_server, monkeypatch):
     assert asked == ["list-sessions", "list-sessions"]
 
 
+@pytest.mark.usefixtures("tmux_backend")
 def test_a_server_that_is_up_is_up_and_a_stopped_one_is_not(make_server, monkeypatch):
     a, b = make_server("on"), make_server("off")
     monkeypatch.setattr(core.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "mc-on\n", ""))

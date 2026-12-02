@@ -29,3 +29,7 @@ The first public version: a command line and a dashboard for running Minecraft s
   files, and a rule that nothing is ever deleted: worlds and servers are moved into `backups/`.
 - **Project files.** README, LICENSE (MIT), CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, issue and pull-request templates, continuous
   integration on Ubuntu and macOS, Dependabot, ruff, and `scripts/make_screenshots.py` for the pictures in `docs/images/`.
+
+### Fixed
+- **Windows.** `mc delete` and `mc rename` move the server's folder instead of failing half way, a busy server says what it is busy
+  with, `mc mods config --fix` handles configs in sub-folders, and secret files are closed to other users.

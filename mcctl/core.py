@@ -83,6 +83,7 @@ def _holder(path):
 @contextlib.contextmanager
 def file_lock(path, what, wait=10.0, label="this"):
     """An exclusive lock on `path` (flock: released by the OS even if the process dies, so there is never a stale lock).
+    Windows keeps the lock file somewhere else (platform.lock_path), but callers always name it by `path`.
     Waits up to `wait` seconds, then raises Busy naming what holds it. Re-entrant for the same thread, so stop() inside
     restart(), or a backup inside stop(), is fine."""
     path = Path(path)
@@ -94,10 +95,14 @@ def file_lock(path, what, wait=10.0, label="this"):
         finally:
             held[str(path)][1] -= 1
         return
+    lock_file = platform.lock_path(path, ROOT)
+    gone = f"{label} doesn't exist any more (its folder is gone)."
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        if lock_file != path:
+            lock_file.parent.mkdir(exist_ok=True)
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
     except FileNotFoundError:
-        raise Fail(f"{label} doesn't exist any more (its folder is gone).") from None
+        raise Fail(gone) from None
     deadline = time.monotonic() + wait
     try:
         while True:
@@ -108,11 +113,13 @@ def file_lock(path, what, wait=10.0, label="this"):
                 if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                     raise
                 if time.monotonic() >= deadline:
-                    h = _holder(path)
+                    h = _holder(lock_file)
                     since = f", started {int(time.time() - h['since'])} s ago" if h.get("since") else ""
                     raise Busy(f"Another operation is already running on {label}: {h.get('what', 'something')}{since}. "
                                "Try again when it finishes.") from None
                 time.sleep(0.2)
+        if not path.parent.is_dir():                # a lock file kept elsewhere opens even when the folder was deleted or renamed
+            raise Fail(gone)
         os.ftruncate(fd, 0)
         os.write(fd, json.dumps({"pid": os.getpid(), "what": what, "since": time.time()}).encode())
         held[str(path)] = [fd, 1]
@@ -131,14 +138,15 @@ def file_lock(path, what, wait=10.0, label="this"):
 def lock_busy(path):
     """What currently holds the lock on `path` (a sentence), or None when it is free. Never holds it afterwards."""
     path = Path(path)
-    if str(path) in _held.__dict__.get("locks", {}) or not path.exists():
+    lock_file = platform.lock_path(path, ROOT)
+    if str(path) in _held.__dict__.get("locks", {}) or not lock_file.exists():
         return None
-    fd = os.open(path, os.O_RDWR)
+    fd = os.open(lock_file, os.O_RDWR)
     try:
         try:
             platform.lock_fd(fd, blocking=False)
         except OSError:
-            h = _holder(path)
+            h = _holder(lock_file)
             return h.get("what") or "something"
         platform.unlock_fd(fd)
         return None
@@ -182,7 +190,7 @@ def save_setting(key, value):
         except (OSError, ValueError):
             data = {}
         data[key] = value
-        write_json_atomic(SETTINGS_FILE, data)
+        write_json_atomic(SETTINGS_FILE, data, mode=0o600 if data.get("webhook_url") else None)   # the webhook URL is a secret
 
 
 # ---------- system ----------

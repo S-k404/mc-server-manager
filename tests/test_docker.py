@@ -1,7 +1,6 @@
 """Docker runtime, VPN/tunnel stack, agent guard and cats. Docker itself is faked: these run offline."""
 import json
 import os
-import stat
 import time
 
 import pytest
@@ -178,10 +177,9 @@ def test_agent_code_stamp_tracks_source_mtime(tmp_path, monkeypatch):
 KEY = "A" * 43 + "="
 
 
-def test_vpn_setup_writes_private_env_and_switches_tunnel(tmp_path):
+def test_vpn_setup_writes_private_env_and_switches_tunnel(tmp_path, assert_owner_only):
     vpn.setup(KEY, "Netherlands")
-    mode = stat.S_IMODE(os.stat(vpn.ENV_FILE).st_mode)
-    assert mode == 0o600                                            # owner-only: it holds a private key
+    assert_owner_only(vpn.ENV_FILE)                                 # it holds a private key
     text = vpn.ENV_FILE.read_text()
     assert "WIREGUARD_PRIVATE_KEY=" + KEY in text and "SERVER_COUNTRIES=Netherlands" in text
     assert vpn.configured() and vpn.enabled()

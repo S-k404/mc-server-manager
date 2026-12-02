@@ -136,6 +136,9 @@ def test_tail_text_starts_on_a_line_boundary(tmp_path):
     small = tmp_path / "small.log"
     small.write_text("a\nb\n")
     assert game.tail_text(small) == "a\nb\n"
+    windows = tmp_path / "windows.log"
+    windows.write_bytes(b"a\r\nb\r\n")                                  # how Minecraft writes its log on Windows
+    assert game.tail_text(windows) == "a\nb\n"
 
 
 # ---------- cracked accounts ----------
