@@ -604,3 +604,38 @@ def test_a_server_folder_vanishing_mid_refresh_does_not_crash_the_dashboard(make
             await pilot.pause(0.3)
             assert app.is_running
     run(go())
+
+
+def test_a_running_windows_server_is_not_shown_as_stopped(make_server, monkeypatch):
+    """The sampler hands every server the list of tmux sessions. Windows has no tmux, so that list must not decide there."""
+    import socket
+    import sys
+    import time
+    from pathlib import Path
+
+    from mcctl import platform, winrunner
+
+    monkeypatch.setattr(platform, "IS_MAC", False)
+    monkeypatch.setattr(platform, "IS_WIN", True)
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parent.parent))     # the runner is its own process, as under mc.cmd
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    s = make_server("pytest-win", port=port)
+    winrunner.spawn_server(s, [sys.executable, "-c", "import time; time.sleep(120)", "java"])     # stands in for the server
+    try:
+        for _ in range(300):
+            if winrunner.is_running(s):
+                break
+            time.sleep(0.1)
+        assert winrunner.is_running(s)
+
+        async def go():
+            app = tui.Dashboard(target=s.name)
+            async with app.run_test(size=(150, 50)) as pilot:
+                await ready(app, pilot)
+                assert app.snapshot.servers[s.name].state == "starting"      # alive, and nothing listens on its port yet
+                assert "STARTING" in str(app.query_one("#statusbar").content)
+        run(go())
+    finally:
+        winrunner.kill_process(s)
