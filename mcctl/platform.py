@@ -94,8 +94,9 @@ def unlock_fd(fd):
 
 
 def make_private(path):
-    """Let only the current user read `path`, a file holding a secret. macOS and Linux: mode 600. Windows ignores that mode (chmod
-    there only sets read-only), so the file gets an access list with one entry, this user, and inherits nothing from its folder.
+    """Close `path`, a file holding a secret, to other users. macOS and Linux: mode 600. Windows ignores that mode (chmod there
+    only sets read-only), so the file gets an access list that names this user and inherits nothing from its folder, so a
+    group like Users or Everyone on the folder does not reach it. SYSTEM and Administrators keep the access they had.
     Returns False if Windows would not do it."""
     if not IS_WIN:
         os.chmod(path, 0o600)

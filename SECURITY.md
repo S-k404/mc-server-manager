@@ -23,7 +23,7 @@ Only the latest release on `main` gets security fixes.
 - **Command injection.** Anything typed by a person that ends up in a server console command or a shell command
   (player names, chat text, item ids, place names, file names, mod names) must be validated. A way around that is a bug.
 - **Secrets.** `tunnel/vpn.env` (the ProtonVPN key), `tunnel/proxy.env` and the Discord webhook in `.mc-settings.json` are
-  owner-only (mode 600; on Windows, which ignores that, an access list naming only you) and never appear on a command line.
+  owner-only (mode 600; on Windows, which ignores that, an access list that names you and shuts out other users, though not administrators) and never appear on a command line.
   None of those, and no server's RCON password, may appear in `mc support` output or in logs.
 - **Downloads.** Server jars, mods, datapacks and modpack files are checked against the checksum their source publishes.
   A way to install something that does not match is a bug. (Known gap: the Java runtime download is not yet checked against

@@ -32,4 +32,4 @@ The first public version: a command line and a dashboard for running Minecraft s
 
 ### Fixed
 - **Windows.** `mc delete` and `mc rename` move the server's folder instead of failing half way, a busy server says what it is busy
-  with, `mc mods config --fix` handles configs in sub-folders, and secret files are readable only by you.
+  with, `mc mods config --fix` handles configs in sub-folders, and secret files are closed to other users.

@@ -59,14 +59,20 @@ def clean_home():
 
 @pytest.fixture
 def assert_owner_only():
-    """A file holding a secret is readable by its owner alone: mode 600, or on Windows an access list with one entry, this user."""
+    """A file holding a secret is closed to other users: mode 600, or on Windows an access list that names this user, inherits
+    nothing from the folder and grants nothing to Everyone or the Users groups. (SYSTEM and Administrators stay on it; an
+    administrator can take any file anyway, and backup and antivirus run as SYSTEM.)"""
     def check(path):
         if sys.platform != "win32":
             assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
             return
         listing = subprocess.run(["icacls", str(path)], capture_output=True, text=True, check=True).stdout
-        entries = [ln.strip() for ln in listing.split("\n\n")[0].replace(str(path), "", 1).splitlines() if ln.strip()]
-        assert len(entries) == 1 and entries[0].lower().endswith(f"\\{getpass.getuser().lower()}:(f)"), listing
+        lines = [ln.strip() for ln in listing.split("\n\n")[0].replace(str(path), "", 1).splitlines() if ln.strip()]
+        who = [ln.rsplit(":(", 1)[0].lower() for ln in lines]
+        assert any(w.endswith("\\" + getpass.getuser().lower()) for w in who), listing
+        assert not any("(i)" in ln.lower() for ln in lines), listing
+        broad = {"everyone", "builtin\\users", "nt authority\\authenticated users", "nt authority\\interactive"}
+        assert not any(w in broad or w.endswith("\\domain users") for w in who), listing
     return check
 
 
