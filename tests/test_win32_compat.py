@@ -531,3 +531,77 @@ def test_uninstall_keeps_agent_started_servers_running(tmp_path_factory, monkeyp
         if jdk_link.exists():
             subprocess.run(["cmd", "/c", "rmdir", str(jdk_link)], check=False)
 
+
+def test_relax_windows_task_xml_clears_time_limit_and_battery_caps():
+    sample = (
+        '\ufeff<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>false</StartWhenAvailable>\n"
+        "    <ExecutionTimeLimit>PT72H</ExecutionTimeLimit>\n"
+        "    <Priority>7</Priority>\n"
+        "  </Settings>\n"
+        "</Task>\n"
+    )
+    updated = agent._relax_windows_task_xml(sample)
+    root = ET.fromstring(updated)
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.findtext(".//t:Settings/t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
+    assert root.findtext(".//t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns) == "false"
+    assert root.findtext(".//t:Settings/t:StopIfGoingOnBatteries", namespaces=ns) == "false"
+    children = [el.tag.split("}", 1)[1] for el in root.find("t:Settings", namespaces=ns)]
+    assert children.index("DisallowStartIfOnBatteries") < children.index("StopIfGoingOnBatteries")
+    assert children.index("ExecutionTimeLimit") < children.index("Priority")
+
+
+def test_mc_agent_launcher_reloads_mcctl_on_code_change_exit(tmp_path, monkeypatch):
+    app = tmp_path / "mc-app"
+    app.mkdir()
+    launcher = app / "mc_agent.py"
+    launcher.write_text((REPO / "mc_agent.py").read_text(encoding="utf-8"), encoding="utf-8")
+    state_file = app / ".mc-agent.json"
+    runs = []
+
+    def fake_run_module(module, **kwargs):
+        runs.append(module)
+        if len(runs) == 1:
+            sys.modules["mcctl._reload_probe"] = types.ModuleType("mcctl._reload_probe")
+            state_file.write_text(json.dumps({"reloaded": True}), encoding="utf-8")
+            raise SystemExit(0)
+        assert "mcctl._reload_probe" not in sys.modules
+        state_file.write_text(json.dumps({}), encoding="utf-8")
+
+    monkeypatch.setattr(runpy, "run_module", fake_run_module)
+    monkeypatch.setattr(sys, "argv", [str(launcher)])
+    saved_modules = {k: v for k, v in sys.modules.items() if k == "mcctl" or k.startswith("mcctl.")}
+    try:
+        runpy.run_path(str(launcher), run_name="__main__")
+    finally:
+        sys.modules.pop("mcctl._reload_probe", None)
+        sys.modules.update(saved_modules)
+    assert runs == ["mcctl", "mcctl"]
+
+
+def test_winrunner_breaks_away_from_job_and_falls_back_on_permission_error(make_server, monkeypatch):
+    s = make_server("breakaway")
+    monkeypatch.setattr(winrunner.sys, "platform", "win32")
+    flags_seen = []
+
+    def fake_popen(argv, **kw):
+        flags_seen.append(kw.get("creationflags", 0))
+        if len(flags_seen) == 1:
+            raise PermissionError(5, "Access is denied")
+        return types.SimpleNamespace(pid=7777)
+
+    monkeypatch.setattr(winrunner.subprocess, "Popen", fake_popen)
+    assert winrunner.spawn_server(s, ["java.exe", "-jar", "server.jar"]) == 7777
+    assert flags_seen == [
+        winrunner.CREATE_FLAGS | winrunner.CREATE_BREAKAWAY_FROM_JOB,
+        winrunner.CREATE_FLAGS,
+    ]
+
+

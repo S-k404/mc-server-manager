@@ -9,11 +9,14 @@ from pathlib import Path
 
 import psutil
 
+CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
 if sys.platform == "win32":
     CREATE_FLAGS = (
         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        | CREATE_NO_WINDOW
     )
 else:
     CREATE_FLAGS = 0
@@ -85,20 +88,21 @@ def spawn_server(s, argv):
     s.state_dir.mkdir(exist_ok=True)
     pid_file(s).unlink(missing_ok=True)
     cmd_queue_file(s).write_text("", encoding="utf-8")
-    kwargs = {}
+    cmd = [sys.executable, "-m", "mcctl.winrunner", str(s.dir), *argv]
+    common = {
+        "cwd": str(s.dir),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
     if sys.platform == "win32":
-        kwargs["creationflags"] = CREATE_FLAGS
+        try:
+            proc = subprocess.Popen(cmd, creationflags=CREATE_FLAGS | CREATE_BREAKAWAY_FROM_JOB, **common)
+        except OSError:
+            proc = subprocess.Popen(cmd, creationflags=CREATE_FLAGS, **common)
     else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "mcctl.winrunner", str(s.dir), *argv],
-        cwd=str(s.dir),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        **kwargs,
-    )
+        proc = subprocess.Popen(cmd, start_new_session=True, **common)
     return proc.pid
 
 
@@ -122,12 +126,14 @@ def run_server_loop(server_dir, argv):
     pos = queue.stat().st_size
     (state_dir / "exit").unlink(missing_ok=True)
 
+    child_kwargs = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
     child = subprocess.Popen(
         argv,
         cwd=str(server_dir),
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
+        **child_kwargs,
     )
     (state_dir / "pid").write_text(json.dumps({"pid": os.getpid(), "java_pid": child.pid, "started": time.time()}))
     try:
