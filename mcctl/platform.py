@@ -128,12 +128,17 @@ def _windows_sid():
 
 def windows_account():
     """The account this process runs as, `DOMAIN\\user`, or None. Asked of Windows rather than read from USERNAME and USERDOMAIN,
-    which a launcher that starts a process as another user can leave as they were for the first."""
+    which a launcher that starts a process as another user can leave as they were for the first. Not read from `whoami`: it prints
+    in the console's code page, which turns an accented name into something else."""
     try:
-        out = subprocess.run([_system32("whoami.exe")], capture_output=True, text=True).stdout.strip()
-    except OSError:
-        return None
-    return out if "\\" in out else None
+        import ctypes
+        size = ctypes.c_ulong(512)
+        name = ctypes.create_unicode_buffer(size.value)
+        if ctypes.windll.secur32.GetUserNameExW(2, name, ctypes.byref(size)):          # 2 = NameSamCompatible: DOMAIN\user
+            return name.value or None
+    except (AttributeError, OSError):                                                  # not Windows
+        pass
+    return None
 
 
 def _system32(name):

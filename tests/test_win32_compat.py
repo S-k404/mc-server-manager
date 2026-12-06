@@ -677,6 +677,16 @@ def test_the_agent_task_says_why_when_neither_registration_is_allowed(tmp_path, 
         agent.install_windows_task()
 
 
+def test_the_windows_account_is_asked_of_windows():
+    account = platform.windows_account()
+    if sys.platform != "win32":
+        assert account is None
+        return
+    whoami = subprocess.run([os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "whoami.exe")],
+                            capture_output=True, text=True).stdout.strip()
+    assert "\\" in account and account.lower() == whoami.lower(), (account, whoami)
+
+
 def _grant(user, path, rights):
     subprocess.run(["icacls", str(path), "/grant", f"{user}:(OI)(CI){rights}"], check=True, capture_output=True)
 
