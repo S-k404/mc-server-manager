@@ -594,9 +594,9 @@ def docs_cmd():
             walk(sub, path)
     walk(root, "")
     target = core.ROOT / "docs" / "COMMANDS.md"
-    intro = target.read_text().split("```")[0] if target.exists() else "# Every `mc` command\n\n"
+    intro = target.read_text(encoding="utf-8", errors="replace").split("```")[0] if target.exists() else "# Every `mc` command\n\n"
     body = "\n".join(f"{a:<36} {b}".rstrip() for a, b in rows)
-    target.write_text(f"{intro}```\n{body}\n```\n")
+    target.write_text(f"{intro}```\n{body}\n```\n", encoding="utf-8")
     console.print(f"{GOOD} Wrote {target.relative_to(core.ROOT)} ({len(rows)} commands).")
 
 

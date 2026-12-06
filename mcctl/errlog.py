@@ -39,6 +39,6 @@ def record(exc, argv=()):
     with contextlib.suppress(OSError):
         LOG.parent.mkdir(exist_ok=True)
         _rotate()
-        with open(LOG, "a") as f:
+        with open(LOG, "a", encoding="utf-8") as f:
             f.write(redact(text))
     return LOG

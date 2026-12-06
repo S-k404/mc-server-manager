@@ -51,7 +51,7 @@ NEED_NATPMP = ("Proton gave no forwarded port. Port forwarding needs a paid plan
 
 # ---------- config ----------
 def configured():
-    return ENV_FILE.exists() and "WIREGUARD_PRIVATE_KEY=" in ENV_FILE.read_text()
+    return ENV_FILE.exists() and "WIREGUARD_PRIVATE_KEY=" in ENV_FILE.read_text(encoding="utf-8", errors="replace")
 
 
 def enabled():
@@ -63,7 +63,7 @@ def _env_values():
     """tunnel/vpn.env as a dict (empty when it isn't there)."""
     out = {}
     try:
-        for line in ENV_FILE.read_text().splitlines():
+        for line in ENV_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
             key, sep, value = line.partition("=")
             if sep and key.strip():
                 out[key.strip()] = value.strip()
@@ -201,7 +201,7 @@ def _forward_port():
 def _proxy_password():
     """The sign-in proxy's password. Made once and kept in tunnel/proxy.env (owner-only), which Docker reads as an env file."""
     try:
-        for line in PROXY_FILE.read_text().splitlines():
+        for line in PROXY_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("HTTPPROXY_PASSWORD=") and len(line) > len("HTTPPROXY_PASSWORD=") + 12:
                 return line.split("=", 1)[1]
     except OSError:
@@ -510,7 +510,7 @@ def public_address(live=False):
     if live:
         return status().get("public")
     try:
-        data = json.loads(CACHE_FILE.read_text())
+        data = json.loads(CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
     return data["public"] if time.time() - data.get("at", 0) < CACHE_SECONDS else None
@@ -534,7 +534,7 @@ def last_latency(address=None):
     """{'ms', 'age'} for the last measured round trip, or None when there is none, it is old, or it was measured against
     a different address (the forwarded port and the exit IP change whenever the VPN reconnects)."""
     try:
-        data = json.loads(LATENCY_FILE.read_text())
+        data = json.loads(LATENCY_FILE.read_text(encoding="utf-8", errors="replace"))
         ms, at = float(data["ms"]), float(data["at"])
     except (OSError, ValueError, KeyError, TypeError):
         return None

@@ -96,7 +96,7 @@ def roster(s):
     known = {e["name"] for e in s.json_list("usercache.json")}
     last_left = {}
     if s.log_path.exists():
-        for line in s.log_path.read_text(errors="replace").splitlines():
+        for line in s.log_path.read_text(encoding="utf-8", errors="replace").splitlines():
             m = re.search(r"\[([\d:]+)\].*: (\w+) left the game", line)
             if m:
                 last_left[m.group(2)] = m.group(1)

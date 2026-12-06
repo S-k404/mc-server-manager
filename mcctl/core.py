@@ -75,7 +75,7 @@ _held = threading.local()
 
 def _holder(path):
     try:
-        return json.loads(Path(path).read_text() or "{}")
+        return json.loads(Path(path).read_text(encoding="utf-8", errors="replace") or "{}")
     except (OSError, ValueError):
         return {}
 
@@ -178,7 +178,7 @@ def require_disk(path, need, what):
 # ---------- tool-wide settings ----------
 def setting(key, default=None):
     try:
-        return json.loads(SETTINGS_FILE.read_text()).get(key, default)
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8", errors="replace")).get(key, default)
     except (OSError, ValueError):
         return default
 
@@ -186,11 +186,55 @@ def setting(key, default=None):
 def save_setting(key, value):
     with file_lock(ROOT / ".mc-settings.lock", "saving a setting", wait=5, label="the settings file"):
         try:
-            data = json.loads(SETTINGS_FILE.read_text())
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             data = {}
         data[key] = value
         write_json_atomic(SETTINGS_FILE, data, mode=0o600 if data.get("webhook_url") else None)   # the webhook URL is a secret
+
+
+# ---------- .properties files ----------
+# server.properties and the mods' configs are read and edited as bytes, one line at a time. They may hold text in more than one
+# encoding (UTF-8 now, the Windows code page from an older mc, Latin-1 from a person's editor), and a setting that changes one line
+# must not touch the bytes of any other, so the file is never decoded and re-encoded as a whole.
+def _decode_line(raw):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")       # an older file: show it as the Windows code page would
+
+
+def properties(path):
+    """The key=value pairs of a .properties file as a dict (empty when the file isn't there). Never fails on bytes that aren't UTF-8."""
+    path = Path(path)
+    out = {}
+    if path.exists():
+        for raw in path.read_bytes().splitlines():          # bytes.splitlines() splits on LF, CRLF and CR only
+            line = _decode_line(raw)
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                out[k] = v
+    return out
+
+
+def set_property(path, key, value):
+    """Set `key` in a .properties file (created if missing): the line is replaced, or added at the end. Every other line keeps its
+    bytes and its line ending; the new line is UTF-8 and ends like the file's other lines."""
+    path = Path(path)
+    data = path.read_bytes() if path.exists() else b""
+    prefix = f"{key}=".encode()
+    new = prefix + str(value).encode("utf-8")
+    lines, found = [], False
+    for raw in data.splitlines(keepends=True):
+        if raw.startswith(prefix):
+            raw, found = new + raw[len(raw.rstrip(b"\r\n")):], True
+        lines.append(raw)
+    if not found:
+        eol = b"\r\n" if b"\r\n" in data else b"\n"
+        if data and not data.endswith((b"\n", b"\r")):
+            lines.append(eol)
+        lines.append(new + eol)
+    write_atomic(path, b"".join(lines))
 
 
 # ---------- system ----------
@@ -389,14 +433,7 @@ class Server:
 
     # ----- server.properties -----
     def props(self):
-        p = self.dir / "server.properties"
-        out = {}
-        if p.exists():
-            for line in p.read_text().splitlines():
-                if "=" in line and not line.startswith("#"):
-                    k, v = line.split("=", 1)
-                    out[k] = v
-        return out
+        return properties(self.dir / "server.properties")
 
     def prop(self, key, default=""):
         return self.props().get(key, default)
@@ -405,14 +442,7 @@ class Server:
         return key in self.props()
 
     def set_prop(self, key, value):
-        p = self.dir / "server.properties"
-        text = p.read_text() if p.exists() else ""
-        line = f"{key}={value}"
-        if re.search(rf"^{re.escape(key)}=", text, re.M):
-            text = re.sub(rf"^{re.escape(key)}=.*$", lambda m: line, text, flags=re.M)
-        else:
-            text += ("" if text.endswith("\n") or not text else "\n") + line + "\n"
-        p.write_text(text)
+        set_property(self.dir / "server.properties", key, value)
 
     @property
     def port(self):
@@ -463,7 +493,7 @@ class Server:
             return dk.exit_code(self.container)
         p = self.state_dir / "exit"
         try:
-            return int(p.read_text().strip())
+            return int(p.read_text(encoding="utf-8", errors="replace").strip())
         except (OSError, ValueError):
             return None
 
@@ -473,7 +503,7 @@ class Server:
             return dk.started_at(self.container)
         p = self.state_dir / "started"
         try:
-            return float(p.read_text().strip())
+            return float(p.read_text(encoding="utf-8", errors="replace").strip())
         except (OSError, ValueError):
             return None
 
@@ -572,7 +602,7 @@ class Server:
                 # Minecraft shares one RCON output buffer between connections, so commands from
                 # different mc processes must take turns or their replies get mixed together.
                 self.state_dir.mkdir(exist_ok=True)
-                with open(self.state_dir / "rcon.lock", "w+") as lock:
+                with open(self.state_dir / "rcon.lock", "w+", encoding="utf-8") as lock:
                     platform.lock_fd(lock.fileno(), blocking=True)
                     try:
                         return client.command(command)
@@ -639,7 +669,7 @@ class Server:
     def json_list(self, file):
         p = self.dir / file
         try:
-            return json.loads(p.read_text()) if p.exists() else []
+            return json.loads(p.read_text(encoding="utf-8", errors="replace")) if p.exists() else []
         except ValueError:
             return []
 

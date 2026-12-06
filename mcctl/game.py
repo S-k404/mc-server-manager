@@ -163,7 +163,7 @@ def leaderboard(s, stat="playtime", top=10):
     for d in _stat_dirs(s):
         for f in d.glob("*.json") if d.exists() else []:
             try:
-                value = json.loads(f.read_text()).get("stats", {}).get(group, {}).get(key, 0)
+                value = json.loads(f.read_text(encoding="utf-8", errors="replace")).get("stats", {}).get(group, {}).get(key, 0)
             except (OSError, ValueError):
                 continue
             rows.append((names.get(f.stem, f.stem[:8]), value))
@@ -178,14 +178,14 @@ def player_stats(s, uuid):
         f = d / f"{uuid}.json"
         if f.exists():
             try:
-                stats = json.loads(f.read_text()).get("stats", {})
+                stats = json.loads(f.read_text(encoding="utf-8", errors="replace")).get("stats", {})
             except (OSError, ValueError):
                 continue
             for stat, (group, key, _) in STAT_FILES.items():
                 out[stat] = stats.get(group, {}).get(key, 0)
     adv = s.dir / s.prop("level-name", "world") / "advancements" / f"{uuid}.json"
     try:
-        data = json.loads(adv.read_text())
+        data = json.loads(adv.read_text(encoding="utf-8", errors="replace"))
         out["advancements"] = sum(1 for k, v in data.items() if isinstance(v, dict) and v.get("done")
                                   and not k.startswith("minecraft:recipes/"))
     except (OSError, ValueError):

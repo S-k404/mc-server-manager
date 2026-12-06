@@ -96,7 +96,7 @@ def migrate(data):
 def load(path):
     path = Path(path)
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except ValueError as e:
         raise ConfigError(f"{path} is not valid JSON: {e}") from e
     raw, changed = migrate(raw)

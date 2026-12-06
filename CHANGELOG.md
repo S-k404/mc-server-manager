@@ -5,6 +5,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Windows, text files.** `server.properties`, the logs and mc's own files are read and written as UTF-8 instead of the Windows code
+  page, so a non-ASCII server name or message stays intact. A `server.properties` that is not UTF-8 (written by an older mc or by hand)
+  still reads, and changing one setting leaves every other line byte for byte as it was, line endings included.
+
 ## [3.1.0] - 2026-12-06
 
 The first public version: a command line and a dashboard for running Minecraft servers on your own machine.
