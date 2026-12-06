@@ -1,14 +1,18 @@
 """Cross-platform and Windows 11 compatibility tests for mcctl."""
+import base64
 import io
 import json
 import os
+import re
 import runpy
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import types
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -324,4 +328,299 @@ def test_a_blocking_lock_outwaits_a_slow_holder(tmp_path):
     finally:
         holder.kill()
         holder.wait()
+
+
+# Java 8 class `Sleep` that reads server-port from server.properties, opens a ServerSocket there, and sleeps 120s
+SLEEP_CLASS_B64 = (
+    b"yv66vgAAADQAUQoAFwAkBwAlBwAmCAAnCgADACgKAAIAKQoAAgAqCAArCgAsAC0KACwALgoALAAvCgAwADEKAAIAMgcAMwoADgA0"
+    b"BwA1CgAQADYFAAAAAAAB1MAKADcAOAoAEAAyBwA5BwA6AQAGPGluaXQ+AQADKClWAQAEQ29kZQEAD0xpbmVOdW1iZXJUYWJsZQEA"
+    b"BG1haW4BABYoW0xqYXZhL2xhbmcvU3RyaW5nOylWAQANU3RhY2tNYXBUYWJsZQcAOwEACkV4Y2VwdGlvbnMHADwBAApTb3VyY2VG"
+    b"aWxlAQAKU2xlZXAuamF2YQwAGAAZAQAWamF2YS9pby9CdWZmZXJlZFJlYWRlcgEAEmphdmEvaW8vRmlsZVJlYWRlcgEAEXNlcnZl"
+    b"ci5wcm9wZXJ0aWVzDAAYAD0MABgAPgwAPwBAAQAMc2VydmVyLXBvcnQ9BwBBDABCAEMMAEQARQwARgBABwBHDABIAEkMAEoAGQEA"
+    b"E2phdmEvbGFuZy9UaHJvd2FibGUMAEsATAEAFWphdmEvbmV0L1NlcnZlclNvY2tldAwAGABNBwBODABPAFABAAVTbGVlcAEAEGph"
+    b"dmEvbGFuZy9PYmplY3QBABNbTGphdmEvbGFuZy9TdHJpbmc7AQATamF2YS9sYW5nL0V4Y2VwdGlvbgEAFShMamF2YS9sYW5nL1N0"
+    b"cmluZzspVgEAEyhMamF2YS9pby9SZWFkZXI7KVYBAAhyZWFkTGluZQEAFCgpTGphdmEvbGFuZy9TdHJpbmc7AQAQamF2YS9sYW5n"
+    b"L1N0cmluZwEACnN0YXJ0c1dpdGgBABUoTGphdmEvbGFuZy9TdHJpbmc7KVoBAAlzdWJzdHJpbmcBABUoSSlMamF2YS9sYW5nL1N0"
+    b"cmluZzsBAAR0cmltAQARamF2YS9sYW5nL0ludGVnZXIBAAhwYXJzZUludAEAFShMamF2YS9sYW5nL1N0cmluZzspSQEABWNsb3Nl"
+    b"AQANYWRkU3VwcHJlc3NlZAEAGChMamF2YS9sYW5nL1Rocm93YWJsZTspVgEABChJKVYBABBqYXZhL2xhbmcvVGhyZWFkAQAFc2xl"
+    b"ZXABAAQoSilWACEAFgAXAAAAAAACAAEAGAAZAAEAGgAAAB0AAQABAAAABSq3AAGxAAAAAQAbAAAABgABAAAAAwAJABwAHQACABoA"
+    b"AAEyAAUABQAAAHkRY908uwACWbsAA1kSBLcABbcABk0stgAHWU7GABwtEgi2AAmZ//EtEAy2AAq2AAu4AAw8p//hLLYADacAFU4s"
+    b"tgANpwALOgQtGQS2AA8tv7sAEFkbtwARTRQAErgAFCy2ABWnABVOLLYAFacACzoELRkEtgAPLb+xAAQAFQA3AD4ADgA/AEMARgAO"
+    b"AFkAXwBmAA4AZwBrAG4ADgACABsAAAAyAAwAAAAFAAQABgAVAAgAHgAJACcACgA3AA0APgAGAFAADgBZAA8AXwAQAGYADgB4ABEA"
+    b"HgAAAE8ACv0AFQEHAAIhRgcADv8ABwAEBwAfAQcAAgcADgABBwAOB/kAAf8AFQADBwAfAQcAEAABBwAO/wAHAAQHAB8BBwAQBwAO"
+    b"AAEHAA4H+QABACAAAAAEAAEAIQABACIAAAACACM="
+)
+
+
+def _agent_processes_from(folder):
+    out = []
+    for p in psutil.process_iter(["cmdline"]):
+        cmd = " ".join(p.info["cmdline"] or [])
+        if str(folder) in cmd and "winrunner" not in cmd:
+            out.append(p)
+    return out
+
+
+def _scheduled_agent_processes_from(folder):
+    """The scheduled agent itself (`mc_agent.py` in `folder`), not the servers it started: a server's java.exe also has the app
+    folder in its command line, and it is meant to outlive the agent."""
+    return [p for p in _agent_processes_from(folder) if "mc_agent.py" in " ".join(p.info["cmdline"] or [])]
+
+
+def _describe(procs):
+    return [(p.pid, " ".join(p.info["cmdline"] or [])[:200]) for p in procs]
+
+
+def _pick_ci_jdk():
+    candidates = [
+        os.environ.get("JAVA_HOME_25_X64"),
+        os.environ.get("JAVA_HOME_21_X64"),
+        os.environ.get("JAVA_HOME_17_X64"),
+        os.environ.get("JAVA_HOME"),
+    ]
+    java_bin = shutil.which("java")
+    if java_bin:
+        candidates.append(str(Path(java_bin).resolve().parent.parent))
+    for root in candidates:
+        if not root:
+            continue
+        p = Path(root)
+        rel = p / "release"
+        if (p / "bin" / "java.exe").exists() and rel.exists():
+            m = re.search(r'JAVA_VERSION="(\d+)', rel.read_text(encoding="utf-8", errors="replace"))
+            if m and int(m.group(1)) >= 17:
+                return p, int(m.group(1))
+    return None, None
+
+
+def _free_tcp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _kill_pid_tree(pid):
+    if not pid:
+        return
+    try:
+        proc = psutil.Process(int(pid))
+        for child in [*proc.children(recursive=True), proc]:
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+    except psutil.Error:
+        pass
+
+
+@pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
+                    reason="registers a real scheduled task: only on a throwaway CI runner")
+def test_scheduled_task_has_no_time_limit_or_battery_restrictions(tmp_path_factory, monkeypatch):
+    app = a_copy_of_mc(tmp_path_factory.mktemp("a b"))
+    windows_agent_in(app, monkeypatch)
+    monkeypatch.setattr(agent, "WIN_TASK_NAME", "mc-pytest-agent-settings")
+    try:
+        agent.install()
+        raw = subprocess.run(
+            ["schtasks", "/Query", "/TN", agent.WIN_TASK_NAME, "/XML"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw else raw.decode("utf-8", errors="replace")
+        root = ET.fromstring(text.lstrip("\ufeff"))
+        ns = {"t": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+        prefix = "t:" if ns else ""
+        limit = root.findtext(f".//{prefix}Settings/{prefix}ExecutionTimeLimit", namespaces=ns)
+        disallow_batt = root.findtext(f".//{prefix}Settings/{prefix}DisallowStartIfOnBatteries", namespaces=ns)
+        stop_batt = root.findtext(f".//{prefix}Settings/{prefix}StopIfGoingOnBatteries", namespaces=ns)
+        assert limit == "PT0S", text
+        assert disallow_batt == "false", text
+        assert stop_batt == "false", text
+    finally:
+        agent._schtasks("/End", "/TN", agent.WIN_TASK_NAME)
+        agent._schtasks("/Delete", "/F", "/TN", agent.WIN_TASK_NAME)
+        for p in _agent_processes_from(app):
+            p.kill()
+
+
+@pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
+                    reason="registers a real scheduled task: only on a throwaway CI runner")
+def test_scheduled_task_restarts_when_mc_code_changes(tmp_path_factory, monkeypatch):
+    app = a_copy_of_mc(tmp_path_factory.mktemp("a b"))
+    (app / ".mc-settings.json").write_text(json.dumps({"vpn_desired": True}), encoding="utf-8")
+    windows_agent_in(app, monkeypatch)
+    monkeypatch.setattr(agent, "WIN_TASK_NAME", "mc-pytest-agent-reload")
+    log = app / "logs" / "agent.log"
+    try:
+        agent.install()
+        assert wait_for(lambda: log.exists() and log.read_text(errors="replace").count("agent started") >= 1, 45)
+        target = app / "mcctl" / "core.py"
+        now = time.time() + 10
+        os.utime(target, (now, now))
+        assert wait_for(
+            lambda: "mcctl code changed; restarting the agent" in log.read_text(errors="replace")
+            and log.read_text(errors="replace").count("agent started") >= 2,
+            70,
+        ), log.read_text(errors="replace")
+        assert agent.agent_running() is True
+    finally:
+        agent._schtasks("/End", "/TN", agent.WIN_TASK_NAME)
+        agent._schtasks("/Delete", "/F", "/TN", agent.WIN_TASK_NAME)
+        for p in _agent_processes_from(app):
+            p.kill()
+
+
+@pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
+                    reason="registers a real scheduled task: only on a throwaway CI runner")
+def test_uninstall_keeps_agent_started_servers_running(tmp_path_factory, monkeypatch):
+    jdk_root, java_major = _pick_ci_jdk()
+    assert jdk_root is not None, "no JDK >= 17 found on runner"
+
+    app = a_copy_of_mc(tmp_path_factory.mktemp("a b"))
+    (app / "runtime").mkdir()
+    jdk_link = app / "runtime" / "jdk"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(jdk_link), str(jdk_root)], check=True)
+
+    srv = app / "servers" / "srv"
+    srv.mkdir(parents=True)
+    port = _free_tcp_port()
+    rcon_port = _free_tcp_port()
+    (srv / "instance.json").write_text(
+        json.dumps(
+            {
+                "name": "srv",
+                "mc_version": "26.3",
+                "loader": "vanilla",
+                "java_major": java_major,
+                "port": port,
+                "rcon_port": rcon_port,
+                "ram_gb": 1,
+                "autostart": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (srv / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (srv / "server.properties").write_text(
+        f"server-port={port}\nenable-rcon=true\nrcon.password=testpassword1234567890\n"
+        f"rcon.port={rcon_port}\nbroadcast-rcon-to-ops=false\n",
+        encoding="utf-8",
+    )
+    with zipfile.ZipFile(srv / "server.jar", "w") as z:
+        z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nMain-Class: Sleep\n\n")
+        z.writestr("Sleep.class", base64.b64decode(SLEEP_CLASS_B64))
+
+    windows_agent_in(app, monkeypatch)
+    monkeypatch.setattr(agent, "WIN_TASK_NAME", "mc-pytest-agent-srv")
+    pid_file = srv / ".mc" / "pid"
+    pid_info = {}
+    try:
+        agent.install()
+        assert wait_for(lambda: pid_file.exists(), 45), (app / "logs" / "agent.log").read_text(errors="replace")
+        pid_info = json.loads(pid_file.read_text(encoding="utf-8"))
+        assert wait_for(
+            lambda: psutil.pid_exists(pid_info.get("pid", 0)) and psutil.pid_exists(pid_info.get("java_pid", 0)),
+            15,
+        ), pid_info
+
+        agent.uninstall()
+        assert wait_for(lambda: not _scheduled_agent_processes_from(app), 20), (
+            "the agent outlived `mc agent uninstall`: " + repr(_describe(_scheduled_agent_processes_from(app)))
+        )
+
+        runner = pid_info["pid"]
+        java_pid = pid_info["java_pid"]
+        assert psutil.pid_exists(runner) and psutil.Process(runner).is_running(), (
+            "mc agent uninstall killed winrunner; still running under the app folder: " + repr(_describe(_agent_processes_from(app)))
+        )
+        assert psutil.pid_exists(java_pid) and psutil.Process(java_pid).is_running(), "mc agent uninstall killed the Minecraft server"
+        assert not (srv / ".mc" / "exit").exists()
+    finally:
+        agent._schtasks("/End", "/TN", agent.WIN_TASK_NAME)
+        agent._schtasks("/Delete", "/F", "/TN", agent.WIN_TASK_NAME)
+        for p in _agent_processes_from(app):
+            p.kill()
+        _kill_pid_tree(pid_info.get("java_pid"))
+        _kill_pid_tree(pid_info.get("pid"))
+        if jdk_link.exists():
+            subprocess.run(["cmd", "/c", "rmdir", str(jdk_link)], check=False)
+
+
+def test_relax_windows_task_xml_clears_time_limit_and_battery_caps():
+    sample = (
+        '\ufeff<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>false</StartWhenAvailable>\n"
+        "    <ExecutionTimeLimit>PT72H</ExecutionTimeLimit>\n"
+        "    <Priority>7</Priority>\n"
+        "  </Settings>\n"
+        "</Task>\n"
+    )
+    updated = agent._relax_windows_task_xml(sample)
+    root = ET.fromstring(updated)
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.findtext(".//t:Settings/t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
+    assert root.findtext(".//t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns) == "false"
+    assert root.findtext(".//t:Settings/t:StopIfGoingOnBatteries", namespaces=ns) == "false"
+    children = [el.tag.split("}", 1)[1] for el in root.find("t:Settings", namespaces=ns)]
+    assert children.index("DisallowStartIfOnBatteries") < children.index("StopIfGoingOnBatteries")
+    assert children.index("ExecutionTimeLimit") < children.index("Priority")
+
+
+def test_mc_agent_launcher_reloads_mcctl_on_code_change_exit(tmp_path, monkeypatch):
+    app = tmp_path / "mc-app"
+    app.mkdir()
+    launcher = app / "mc_agent.py"
+    launcher.write_text((REPO / "mc_agent.py").read_text(encoding="utf-8"), encoding="utf-8")
+    state_file = app / ".mc-agent.json"
+    runs = []
+
+    def fake_run_module(module, **kwargs):
+        runs.append(module)
+        if len(runs) == 1:
+            sys.modules["mcctl._reload_probe"] = types.ModuleType("mcctl._reload_probe")
+            state_file.write_text(json.dumps({"reloaded": True}), encoding="utf-8")
+            raise SystemExit(0)
+        assert "mcctl._reload_probe" not in sys.modules
+        state_file.write_text(json.dumps({}), encoding="utf-8")
+
+    monkeypatch.setattr(runpy, "run_module", fake_run_module)
+    monkeypatch.setattr(sys, "argv", [str(launcher)])
+    # the launcher sets MC_HOME/PYTHONPATH and edits sys.path for the whole process; undo that after the test so later tests
+    # (and the subprocesses they start) don't inherit a folder that no longer exists
+    monkeypatch.setenv("MC_HOME", os.environ.get("MC_HOME", ""))
+    monkeypatch.setenv("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    saved_modules = {k: v for k, v in sys.modules.items() if k == "mcctl" or k.startswith("mcctl.")}
+    try:
+        runpy.run_path(str(launcher), run_name="__main__")
+    finally:
+        sys.modules.pop("mcctl._reload_probe", None)
+        sys.modules.update(saved_modules)
+    assert runs == ["mcctl", "mcctl"]
+
+
+def test_winrunner_breaks_away_from_job_and_falls_back_on_permission_error(make_server, monkeypatch):
+    s = make_server("breakaway")
+    monkeypatch.setattr(winrunner.sys, "platform", "win32")
+    flags_seen = []
+
+    def fake_popen(argv, **kw):
+        flags_seen.append(kw.get("creationflags", 0))
+        if len(flags_seen) == 1:
+            raise PermissionError(5, "Access is denied")
+        return types.SimpleNamespace(pid=7777)
+
+    monkeypatch.setattr(winrunner.subprocess, "Popen", fake_popen)
+    assert winrunner.spawn_server(s, ["java.exe", "-jar", "server.jar"]) == 7777
+    assert flags_seen == [
+        winrunner.CREATE_FLAGS | winrunner.CREATE_BREAKAWAY_FROM_JOB,
+        winrunner.CREATE_FLAGS,
+    ]
+
 

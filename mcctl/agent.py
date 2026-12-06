@@ -4,6 +4,7 @@ Runs as a launchd LaunchAgent (`mc agent install`) and loops every TICK seconds.
 is driven by fields in each server's instance.json (autostart, keep_alive, schedules), so the CLI
 and dashboard configure it simply by changing settings.
 """
+import contextlib
 import json
 import os
 import plistlib
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
@@ -303,24 +305,30 @@ def run_forever():
     try:
         platform.lock_fd(lock.fileno(), blocking=False)
     except (BlockingIOError, PermissionError, OSError):
+        lock.close()
         print("mc agent is already running.", file=sys.stderr)
         sys.exit(0)
-    log("agent started")
-    first = not load_state().get("reloaded", False)   # a reload for new code isn't a login: skip autostart
-    stamp = code_stamp()
-    while True:
-        state = tick(load_state(), first=first)
-        state.pop("reloaded", None)
-        first = False
-        if code_stamp() != stamp:
-            # An agent running old code can misread servers it doesn't know about (it once marked a Docker
-            # server as stopped). Exit cleanly; launchd/systemd restart us on the new code.
-            log("mcctl code changed; restarting the agent")
-            state["reloaded"] = True
+    try:
+        log("agent started")
+        first = not load_state().get("reloaded", False)   # a reload for new code isn't a login: skip autostart
+        stamp = code_stamp()
+        while True:
+            state = tick(load_state(), first=first)
+            state.pop("reloaded", None)
+            first = False
+            if code_stamp() != stamp:
+                # An agent running old code can misread servers it doesn't know about (it once marked a Docker
+                # server as stopped). Exit cleanly; launchd/systemd/mc_agent restart us on the new code.
+                log("mcctl code changed; restarting the agent")
+                state["reloaded"] = True
+                save_state(state)
+                sys.exit(0)
             save_state(state)
-            sys.exit(0)
-        save_state(state)
-        time.sleep(next_delay())
+            time.sleep(next_delay())
+    finally:
+        with contextlib.suppress(OSError):
+            platform.unlock_fd(lock.fileno())
+        lock.close()
 
 
 # ---------- install as a login service ----------
@@ -353,9 +361,85 @@ def _remove_legacy():
 
 WIN_TASK_NAME = "mc-server-manager-agent"
 
+_WIN_SETTINGS_ORDER = (
+    "MultipleInstancesPolicy",
+    "DisallowStartIfOnBatteries",
+    "StopIfGoingOnBatteries",
+    "AllowHardTerminate",
+    "StartWhenAvailable",
+    "RunOnlyIfNetworkAvailable",
+    "IdleSettings",
+    "NetworkSettings",
+    "AllowStartOnDemand",
+    "Enabled",
+    "Hidden",
+    "RunOnlyIfIdle",
+    "DisallowStartOnRemoteAppSession",
+    "UseUnifiedSchedulingEngine",
+    "WakeToRun",
+    "ExecutionTimeLimit",
+    "DeleteExpiredTaskAfter",
+    "Priority",
+    "RestartOnFailure",
+)
+
+
+def _decode_schtasks_output(raw):
+    if not isinstance(raw, bytes):
+        return raw
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw:
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
 
 def _schtasks(*args):
-    return subprocess.run(["schtasks", *args], capture_output=True, text=True)
+    r = subprocess.run(["schtasks", *args], capture_output=True)
+    if isinstance(r.stdout, bytes) or isinstance(r.stderr, bytes):
+        return subprocess.CompletedProcess(
+            r.args,
+            r.returncode,
+            _decode_schtasks_output(r.stdout),
+            _decode_schtasks_output(r.stderr),
+        )
+    return r
+
+
+def _relax_windows_task_xml(xml_text: str) -> str:
+    """Remove Task Scheduler's 72 h stop limit and battery restrictions while keeping XSD element order."""
+    root = ET.fromstring(xml_text.lstrip("\ufeff"))
+    ns = root.tag.split("}")[0].strip("{") if "}" in root.tag else ""
+    if ns:
+        ET.register_namespace("", ns)
+
+    def qname(name: str) -> str:
+        return f"{{{ns}}}{name}" if ns else name
+
+    def local(elem: ET.Element) -> str:
+        return elem.tag.split("}", 1)[1] if "}" in elem.tag else elem.tag
+
+    settings = root.find(qname("Settings"))
+    if settings is None:
+        settings = ET.SubElement(root, qname("Settings"))
+
+    rank = {name: i for i, name in enumerate(_WIN_SETTINGS_ORDER)}
+    for name, value in (
+        ("DisallowStartIfOnBatteries", "false"),
+        ("StopIfGoingOnBatteries", "false"),
+        ("ExecutionTimeLimit", "PT0S"),
+    ):
+        elem = settings.find(qname(name))
+        if elem is None:
+            elem = ET.Element(qname(name))
+            target_rank = rank[name]
+            insert_at = len(settings)
+            for idx, child in enumerate(settings):
+                if rank.get(local(child), len(_WIN_SETTINGS_ORDER)) > target_rank:
+                    insert_at = idx
+                    break
+            settings.insert(insert_at, elem)
+        elem.text = value
+
+    return '<?xml version="1.0" encoding="UTF-16"?>\n' + ET.tostring(root, encoding="unicode")
 
 
 def agent_installed():
@@ -437,6 +521,17 @@ def install_windows_task():
     r = _schtasks("/Create", "/F", "/SC", "ONLOGON", "/TN", WIN_TASK_NAME, "/TR", cmd)
     if r.returncode != 0:
         die(f"schtasks refused to register the agent: {(r.stderr or r.stdout).strip()}")
+    q = _schtasks("/Query", "/TN", WIN_TASK_NAME, "/XML")
+    if q.returncode == 0 and isinstance(q.stdout, str) and "<Task" in q.stdout:
+        updated_xml = _relax_windows_task_xml(q.stdout)
+        xml_path = LOG_FILE.parent / ".mc-agent-task.xml"
+        try:
+            xml_path.write_bytes(updated_xml.encode("utf-16"))
+            r2 = _schtasks("/Create", "/F", "/TN", WIN_TASK_NAME, "/XML", str(xml_path))
+            if r2.returncode != 0:
+                die(f"schtasks refused to update agent task settings: {(r2.stderr or r2.stdout).strip()}")
+        finally:
+            xml_path.unlink(missing_ok=True)
     _schtasks("/Run", "/TN", WIN_TASK_NAME)
     ok("Background agent installed as a Windows Task Scheduler job (runs at logon).")
     info("  Turn things on per server: mc set autostart on | mc set keep_alive on | mc schedule backup 6h")
