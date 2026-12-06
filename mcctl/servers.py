@@ -45,12 +45,12 @@ def start(s, wait=True):
         elif platform.IS_WIN:
             from . import winrunner
             java = provision.ensure_java(inst.java_major)
-            (s.state_dir / "started").write_text(str(time.time()))
+            (s.state_dir / "started").write_text(str(time.time()), encoding="utf-8")
             (s.state_dir / "exit").unlink(missing_ok=True)
             winrunner.spawn_server(s, s.launch_argv(java))
         else:
             java = provision.ensure_java(inst.java_major)
-            (s.state_dir / "started").write_text(str(time.time()))
+            (s.state_dir / "started").write_text(str(time.time()), encoding="utf-8")
             (s.state_dir / "exit").unlink(missing_ok=True)
             tmux("new-session", "-d", "-s", s.session, "-c", str(s.dir), "-x", "220", "-y", "50",
                  "/bin/sh", "-c", RUNNER, "mc-run", *s.launch_argv(java))
@@ -180,10 +180,10 @@ def crash_summary(s):
     reports = sorted((s.dir / "crash-reports").glob("*.txt"), key=lambda p: p.stat().st_mtime) \
         if (s.dir / "crash-reports").exists() else []
     report = reports[-1] if reports and reports[-1].stat().st_mtime >= started - 5 else None
-    text = report.read_text(errors="replace") if report else ""
+    text = report.read_text(encoding="utf-8", errors="replace") if report else ""
     log_tail = []
     if s.log_path.exists():
-        lines = s.log_path.read_text(errors="replace").splitlines()
+        lines = s.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         log_tail = [ln for ln in lines[-400:] if re.search(r"ERROR|FATAL|Exception|Caused by", ln)][-15:]
     haystack = text + "\n" + "\n".join(log_tail)
     suspects = []
@@ -269,7 +269,7 @@ def create(name, version=None, loader="fabric", port=None, ram=4, offline=False,
             name=name, mc_version=version, loader=loader, loader_version=loader_version,
             java_major=java_major, port=port, ram_gb=ram, gc=gc, runtime=runtime,
             created=datetime.now().isoformat(timespec="seconds")))
-        (s.dir / "eula.txt").write_text("eula=true\n")
+        (s.dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         wl = "true" if whitelist else "false"
         base = {"server-port": port, "motd": f"\\u00a7a{name}", "white-list": wl, "enforce-whitelist": wl,
                 "online-mode": "false" if offline else "true",

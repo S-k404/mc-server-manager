@@ -1003,11 +1003,12 @@ class Dashboard(App):
         if head in INTERACTIVE_ONLY:
             return self.call_from_thread(console.write_line, f"[x] {INTERACTIVE_ONLY[head]}", "yellow")
         self.call_from_thread(console.write_line, f"$ mc {line}", "bold magenta")
-        env = {**os.environ, "MC_NO_CAT": "1", "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "110"}
+        # Both ends agree on UTF-8: the child writes its streams in it, and this side reads them in it, whatever the machine's default is.
+        env = {**os.environ, "MC_NO_CAT": "1", "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "110", "PYTHONIOENCODING": "utf-8:replace"}
         try:
             proc = subprocess.Popen([sys.executable, "-m", "mcctl", "-s", s.name, *argv], cwd=core.ROOT, env=env,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, errors="replace")
+                                    text=True, encoding="utf-8", errors="replace")
             for raw in proc.stdout:
                 text = ANSI_RE.sub("", raw).rstrip()
                 if text:

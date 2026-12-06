@@ -98,7 +98,7 @@ def remove(s, name):
 # ---------- Modrinth datapacks ----------
 def read_lock(s):
     try:
-        return json.loads((s.dir / LOCK).read_text()).get("packs", {})
+        return json.loads((s.dir / LOCK).read_text(encoding="utf-8", errors="replace")).get("packs", {})
     except (OSError, ValueError):
         return {}
 

@@ -42,6 +42,11 @@ def _mode(call, position):
 
 def unspecified(tree):
     """(line, what) for every text-mode read or write in `tree` that does not name its encoding."""
+    return [(call.lineno, what) for call, what in unspecified_calls(tree)]
+
+
+def unspecified_calls(tree):
+    """(call node, what) for every text-mode read or write in `tree` that does not name its encoding."""
     found = []
     for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
         func, names = call.func, {k.arg for k in call.keywords}
@@ -50,7 +55,7 @@ def unspecified(tree):
         if isinstance(func, ast.Attribute) and func.attr in ("read_text", "write_text"):
             encoding_at = 0 if func.attr == "read_text" else 1      # read_text(encoding, errors) / write_text(data, encoding, ...)
             if "encoding" not in names and len(call.args) <= encoding_at:
-                found.append((call.lineno, f".{func.attr}()"))
+                found.append((call, f".{func.attr}()"))
             continue
         receiver = func.value.id if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) else None
         if isinstance(func, ast.Name) and func.id == "open" or isinstance(func, ast.Attribute) and func.attr == "fdopen" \
@@ -62,7 +67,7 @@ def unspecified(tree):
             continue
         mode = _mode(call, mode_at)
         if (mode is None or "b" not in mode) and "encoding" not in names and len(call.args) <= encoding_at:
-            found.append((call.lineno, "open()"))
+            found.append((call, "open()"))
     return found
 
 
@@ -165,10 +170,9 @@ def set_prop_keeps_line_endings():
 
 @case
 def voice_config_edit_keeps_legacy_bytes():
-    from mcctl import voice
     p = HOME / "voicechat-server.properties"
     p.write_bytes(b"# voice \xe9\nport=24454\nvoice_host=\n")
-    voice._set_property(p, "voice_host", "203.0.113.5:24454")
+    core.set_property(p, "voice_host", "203.0.113.5:24454")
     return p.read_bytes().hex()
 
 

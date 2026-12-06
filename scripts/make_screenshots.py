@@ -54,11 +54,11 @@ def build_demo():
         (d / "instance.json").write_text(json.dumps({
             "name": name, "mc_version": "1.21.4", "loader": loader, "java_major": 21, "port": port, "ram_gb": 4,
             "desired": "running" if running else "stopped", "autostart": running, "keep_alive": running, "autobackup": running,
-            "schedules": {"backup_every": 6 * 3600, "restart_at": "05:00"} if running else {}}))
+            "schedules": {"backup_every": 6 * 3600, "restart_at": "05:00"} if running else {}}), encoding="utf-8")
         (d / "server.properties").write_text(f"server-port={port}\nmotd=Weekend builds\ndifficulty=normal\nwhite-list=true\n"
-                                             "online-mode=true\nview-distance=10\nmax-players=10\n")
+                                             "online-mode=true\nview-distance=10\nmax-players=10\n", encoding="utf-8")
     s = core.Server("survival")
-    (s.dir / "logs" / "latest.log").write_text(LOG)
+    (s.dir / "logs" / "latest.log").write_text(LOG, encoding="utf-8")
     now = time.time()
     s.backups_dir.mkdir(parents=True, exist_ok=True)
     for hours_ago, mb in ((1, 24.5), (7, 24.1), (13, 23.6), (25, 22.9), (49, 21.4)):     # a small world, so the demo stays quick

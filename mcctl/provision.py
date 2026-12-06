@@ -29,7 +29,7 @@ def installed_javas():
     found = {}
     for java in platform.java_bins(RUNTIME):
         release = java.parent.parent / "release"
-        m = re.search(r'JAVA_VERSION="(\d+)', release.read_text()) if release.exists() else None
+        m = re.search(r'JAVA_VERSION="(\d+)', release.read_text(encoding="utf-8", errors="replace")) if release.exists() else None
         if m:
             found[int(m.group(1))] = java
     return found

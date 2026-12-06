@@ -37,3 +37,6 @@ The first public version: a command line and a dashboard for running Minecraft s
   waiting its turn keeps waiting instead of failing after about 10 seconds.
 - **Windows, the background agent.** The task that `mc agent install` registers can now find mcctl and your servers. If you installed
   the agent before, run `mc agent install` again.
+- **Windows, text files.** `server.properties`, the logs and mc's own files are read and written as UTF-8 instead of the Windows code
+  page, so a non-ASCII server name or message stays intact. A `server.properties` that is not UTF-8 (written by an older mc or by hand)
+  still reads, and changing one setting leaves every other line byte for byte as it was, line endings included.

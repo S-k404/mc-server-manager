@@ -19,8 +19,8 @@ import re
 import time
 
 from . import platform, share, vpn
-from .atomic import write_atomic, write_json_atomic
-from .core import ROOT, all_servers
+from .atomic import write_json_atomic
+from .core import ROOT, all_servers, set_property
 
 STATE_FILE = ROOT / ".mc-voice.json"        # per server: the voice_host mc wrote, and a restart that is waiting for the room to empty
 DEFAULT_PORT = 24454
@@ -109,7 +109,7 @@ def ensure_port(s):
         return ""
     for candidate in range(DEFAULT_PORT, DEFAULT_PORT + 100):
         if candidate != port and candidate not in taken and udp_free(candidate, bind):
-            _set_property(config_file(s), "port", candidate)
+            set_property(config_file(s), "port", candidate)
             why = ("it is outside 1024-65535" if out_of_range else
                    "another server's voice chat has it" if port in taken else "it is in use")
             return f"voice chat port {port} can't be used ({why}): now {candidate}"
@@ -130,19 +130,9 @@ def wanted(s):
     return vpn.public_now() if route(s) == "vpn" else ""
 
 
-def _set_property(path, key, value):
-    text = path.read_text(errors="replace")
-    line = f"{key}={value}"
-    if re.search(rf"^{re.escape(key)}=", text, re.M):
-        text = re.sub(rf"^{re.escape(key)}=.*$", lambda m: line, text, count=1, flags=re.M)
-    else:
-        text += ("" if text.endswith("\n") or not text else "\n") + line + "\n"
-    write_atomic(path, text)
-
-
 def _load():
     try:
-        data = json.loads(STATE_FILE.read_text())
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8", errors="replace"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -169,7 +159,7 @@ def sync(s, now=None):
     mine = (state.get(s.name) or {}).get("value", "")
     if have and have != mine:
         return ""                               # somebody else's setting: never overwritten, never removed
-    _set_property(config_file(s), "voice_host", want)
+    set_property(config_file(s), "voice_host", want)
     entry = state.setdefault(s.name, {})
     entry["value"] = want
     entry["changed"] = now or time.time()

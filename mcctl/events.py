@@ -23,7 +23,7 @@ def add(server, kind, text, when=None):
     try:
         p = path()
         fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        with os.fdopen(fd, "a") as f:
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(line)
         if p.stat().st_size > MAX_BYTES:
             _trim(p)
@@ -33,9 +33,9 @@ def add(server, kind, text, when=None):
 
 def _trim(p):
     try:
-        lines = p.read_text().splitlines()[-KEEP:]
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP:]
         tmp = p.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines) + "\n")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.replace(tmp, p)
     except OSError:
         pass
@@ -44,7 +44,7 @@ def _trim(p):
 def recent(n=20, server=None, kinds=None):
     """The newest `n` events (oldest first), optionally for one server and/or some kinds."""
     try:
-        raw = path().read_text().splitlines()
+        raw = path().read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     out = []

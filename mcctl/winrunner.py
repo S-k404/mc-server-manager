@@ -32,7 +32,7 @@ def cmd_queue_file(s):
 
 def read_pid_info(s):
     try:
-        data = json.loads(pid_file(s).read_text())
+        data = json.loads(pid_file(s).read_text(encoding="utf-8", errors="replace"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -135,7 +135,7 @@ def run_server_loop(server_dir, argv):
         stderr=subprocess.STDOUT,
         **child_kwargs,
     )
-    (state_dir / "pid").write_text(json.dumps({"pid": os.getpid(), "java_pid": child.pid, "started": time.time()}))
+    (state_dir / "pid").write_text(json.dumps({"pid": os.getpid(), "java_pid": child.pid, "started": time.time()}), encoding="utf-8")
     try:
         while child.poll() is None:
             try:
@@ -155,7 +155,7 @@ def run_server_loop(server_dir, argv):
             time.sleep(0.1)
     finally:
         rc = child.wait()
-        (state_dir / "exit").write_text(str(rc))
+        (state_dir / "exit").write_text(str(rc), encoding="utf-8")
         with contextlib.suppress(OSError):
             (state_dir / "pid").unlink(missing_ok=True)
     return rc

@@ -186,7 +186,7 @@ def _properties(path):
     """The key=value pairs of a .properties file, or None when it can't be read."""
     out = {}
     try:
-        for line in path.read_text(errors="replace").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 key, value = line.split("=", 1)
@@ -302,7 +302,7 @@ def _log_text(s):
         newest = sorted(crashes.glob("*.txt"), key=lambda p: p.stat().st_mtime)[-1:]
         for rep in newest:
             if rep.name in text:                       # the log names it: it belongs to this run, not an old one
-                text += "\n" + rep.read_text(errors="replace")[:200_000]
+                text += "\n" + rep.read_text(encoding="utf-8", errors="replace")[:200_000]
     return text
 
 

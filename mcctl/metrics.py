@@ -36,7 +36,7 @@ def row(sampler, servers, now=None):
 def append(r):
     try:
         fd = os.open(path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        with os.fdopen(fd, "a") as f:
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps(r) + "\n")
     except OSError:
         pass
@@ -46,7 +46,7 @@ def load(seconds, now=None):
     now = now or time.time()
     rows = []
     try:
-        with open(path()) as f:
+        with open(path(), encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
                     r = json.loads(line)
@@ -86,9 +86,9 @@ def prune(now=None):
     cutoff = (now or time.time()) - RETENTION_DAYS * 86400
     p = path()
     try:
-        keep = [ln for ln in p.read_text().splitlines() if _ts(ln) >= cutoff]
+        keep = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if _ts(ln) >= cutoff]
         tmp = p.with_suffix(".tmp")
-        tmp.write_text("".join(ln + "\n" for ln in keep))
+        tmp.write_text("".join(ln + "\n" for ln in keep), encoding="utf-8")
         os.replace(tmp, p)
     except OSError:
         pass
