@@ -5,6 +5,7 @@ import json
 import os
 import re
 import runpy
+import secrets
 import shlex
 import shutil
 import socket
@@ -20,6 +21,7 @@ import psutil
 import pytest
 
 from mcctl import agent, core, platform, provision, servers, winrunner
+from mcctl.core import Fail
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -624,3 +626,108 @@ def test_winrunner_breaks_away_from_job_and_falls_back_on_permission_error(make_
     ]
 
 
+
+
+def _registered_xml(args):
+    """The task definition `schtasks /Create /XML <file>` was given, read while the file still exists."""
+    raw = Path(args[args.index("/XML") + 1]).read_bytes()
+    return ET.fromstring(raw.decode("utf-16").lstrip("﻿"))
+
+
+def test_the_agent_task_is_registered_for_one_user_when_any_users_logon_is_refused(tmp_path, monkeypatch):
+    """`schtasks /SC ONLOGON` means "when anyone logs on", and Windows lets only an administrator register that (shown with a real
+    standard user on CI, below). A logon for one user is open to that user, so the task falls back to it."""
+    app = a_copy_of_mc(tmp_path / "my mc")
+    windows_agent_in(app, monkeypatch)
+    monkeypatch.setattr(agent.platform, "windows_account", lambda: "PC\\someone", raising=False)
+    calls, definitions = [], []
+
+    def schtasks(*args):
+        calls.append(args)
+        if args[0] == "/Create" and "/SC" in args:
+            return subprocess.CompletedProcess(args, 1, "", "ERROR: Access is denied.\r\n")
+        if args[0] == "/Create" and "/XML" in args:
+            definitions.append(_registered_xml(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(agent, "_schtasks", schtasks)
+    agent.install_windows_task()
+
+    assert len(definitions) == 1, calls
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    task = definitions[0]
+    assert task.findtext("t:Triggers/t:LogonTrigger/t:UserId", namespaces=ns) == "PC\\someone"
+    assert task.findtext("t:Principals/t:Principal/t:UserId", namespaces=ns) == "PC\\someone"
+    assert task.findtext("t:Principals/t:Principal/t:LogonType", namespaces=ns) == "InteractiveToken"
+    assert task.findtext("t:Principals/t:Principal/t:RunLevel", namespaces=ns) == "LeastPrivilege"
+    assert task.findtext("t:Settings/t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
+    assert task.findtext("t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns) == "false"
+    assert task.findtext("t:Settings/t:StopIfGoingOnBatteries", namespaces=ns) == "false"
+    assert task.findtext("t:Actions/t:Exec/t:Command", namespaces=ns) == agent.python_bin()
+    assert task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns) == f'"{app / "mc_agent.py"}"'
+    assert any(c[0] == "/Run" for c in calls), "the agent was registered but not started"
+
+
+def test_the_agent_task_says_why_when_neither_registration_is_allowed(tmp_path, monkeypatch):
+    windows_agent_in(tmp_path, monkeypatch)
+    monkeypatch.setattr(agent.platform, "windows_account", lambda: "PC\\someone", raising=False)
+    refused = lambda *args: subprocess.CompletedProcess(args, 1, "", "ERROR: Access is denied.\r\n")  # noqa: E731
+    monkeypatch.setattr(agent, "_schtasks", refused)
+    with pytest.raises(Fail, match="Access is denied"):
+        agent.install_windows_task()
+
+
+def _grant(user, path, rights):
+    subprocess.run(["icacls", str(path), "/grant", f"{user}:(OI)(CI){rights}"], check=True, capture_output=True)
+
+
+@pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
+                    reason="makes a Windows user and registers a real scheduled task: only on a throwaway CI runner")
+def test_a_user_without_administrator_rights_can_register_the_agent_task(tmp_path_factory, monkeypatch):
+    """The CI runner is an administrator, so this makes an ordinary user (not in Administrators, medium integrity) and runs
+    `mc agent install` as them. Not covered: the task firing at a real logon, which CI cannot do."""
+    user = "mcpytestuser"
+    password = "Zz9!" + secrets.token_hex(4)                         # at most 14 characters, or `net user` stops to ask
+    task = "mc-pytest-agent-standard-user"
+    app = a_copy_of_mc(tmp_path_factory.mktemp("a b"))
+    subprocess.run(["net", "user", user, password, "/add"], check=True, capture_output=True)
+    try:
+        _grant(user, app, "M")
+        for folder in {Path(sys.prefix), Path(sys.base_prefix)}:     # the interpreter and the packages it runs with
+            _grant(user, folder, "RX")
+        (app / "register.py").write_text(
+            "import sys\nfrom pathlib import Path\nfrom mcctl import agent\n"
+            "agent.ROOT = Path(sys.argv[1])\nagent.LOG_FILE = agent.ROOT / 'logs' / 'agent.log'\n"
+            "agent.WIN_TASK_NAME = sys.argv[2]\nagent.install()\n"
+        )
+        out = app / "register-output.txt"
+        (app / "register.bat").write_text(
+            f'@echo off\nset MC_HOME={app}\nset PYTHONPATH={app}\n'
+            f'"{sys.executable}" "{app / "register.py"}" "{app}" {task} > "{out}" 2>&1\necho exit=%errorlevel% >> "{out}"\n'
+        )
+        script = (
+            "$p = ConvertTo-SecureString $env:MC_STD_PW -AsPlainText -Force; "
+            "$c = New-Object System.Management.Automation.PSCredential($env:MC_STD_USER, $p); "
+            "Start-Process -FilePath cmd.exe -ArgumentList '/c', ('\"' + $env:MC_STD_BAT + '\"') -Credential $c "
+            "-LoadUserProfile -WorkingDirectory $env:MC_STD_DIR -Wait"
+        )
+        env = {**os.environ, "MC_STD_PW": password, "MC_STD_USER": user, "MC_STD_BAT": str(app / "register.bat"), "MC_STD_DIR": str(app)}
+        ran = subprocess.run([shutil.which("pwsh") or "powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                             env=env, capture_output=True, text=True, timeout=240)
+        output = out.read_text(errors="replace") if out.exists() else f"no output; {ran.stdout} {ran.stderr}"
+        assert "exit=0" in output, output
+
+        listing = subprocess.run(["schtasks", "/Query", "/TN", task, "/V", "/FO", "LIST"], capture_output=True, text=True)
+        assert listing.returncode == 0, listing.stdout + listing.stderr
+        assert re.search(rf"Run As User:\s+\S*{user}\b", listing.stdout), listing.stdout
+        assert "At logon time" in listing.stdout, listing.stdout
+        definition = subprocess.run(["schtasks", "/Query", "/TN", task, "/XML"], capture_output=True).stdout
+        text = agent._decode_schtasks_output(definition)
+        assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in text, text
+        assert "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" in text, text
+    finally:
+        agent._schtasks("/End", "/TN", task)
+        agent._schtasks("/Delete", "/F", "/TN", task)
+        for p in processes_from(app):
+            p.kill()
+        subprocess.run(["net", "user", user, "/delete"], capture_output=True)
