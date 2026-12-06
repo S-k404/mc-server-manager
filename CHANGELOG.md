@@ -5,6 +5,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Windows, text files.** `server.properties`, the logs and mc's own files are read and written as UTF-8 instead of the Windows code
+  page, so a non-ASCII server name or message stays intact. A `server.properties` that is not UTF-8 (written by an older mc or by hand)
+  still reads, and changing one setting leaves every other line byte for byte as it was, line endings included.
+
+## [3.1.0] - 2026-12-06
+
 The first public version: a command line and a dashboard for running Minecraft servers on your own machine.
 
 ### Added
@@ -13,8 +20,9 @@ The first public version: a command line and a dashboard for running Minecraft s
   Paper and vanilla. Java runtimes are downloaded per Minecraft version.
 - **A dashboard** (`mc` alone): Live console with a command line, Overview, Players, Game, Files (editor, import and export), Mods and
   datapacks, Backups, Network, Settings and Resources, with a status bar on every tab.
-- **A background agent** (launchd on macOS, systemd on Linux): autostart, crash restarts, scheduled backups and restarts,
+- **A background agent** (launchd on macOS, systemd on Linux, Task Scheduler on Windows 11): autostart, crash restarts, scheduled backups and restarts,
   notifications, alerts to a Discord webhook, and care of the VPN stack.
+- **Windows 11.** Servers run natively without tmux through a detached subprocess runner, with `install.ps1` to set it up and `mc.ps1` / `mc.cmd` launchers.
 - **Mods.** Modrinth search, install with dependencies, update and pin; `mc mods doctor` finds what is missing, in conflict or built for
   the wrong version, and fixes the safe cases; `mc mods config` checks every mod's config file; optional notes on a new mod from a tiny
   local model; `.mrpack` import and export.
@@ -28,7 +36,7 @@ The first public version: a command line and a dashboard for running Minecraft s
 - **Safety.** Atomic writes, per-server operation locks, disk-space checks, an error log, validated console input, owner-only secret
   files, and a rule that nothing is ever deleted: worlds and servers are moved into `backups/`.
 - **Project files.** README, LICENSE (MIT), CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, issue and pull-request templates, continuous
-  integration on Ubuntu and macOS, Dependabot, ruff, and `scripts/make_screenshots.py` for the pictures in `docs/images/`.
+  integration on Ubuntu, macOS and Windows, Dependabot, ruff, and `scripts/make_screenshots.py` for the pictures in `docs/images/`.
 
 ### Fixed
 - **Windows.** `mc delete` and `mc rename` move the server's folder instead of failing half way, a busy server says what it is busy
@@ -37,6 +45,6 @@ The first public version: a command line and a dashboard for running Minecraft s
   waiting its turn keeps waiting instead of failing after about 10 seconds.
 - **Windows, the background agent.** The task that `mc agent install` registers can now find mcctl and your servers. If you installed
   the agent before, run `mc agent install` again.
-- **Windows, text files.** `server.properties`, the logs and mc's own files are read and written as UTF-8 instead of the Windows code
-  page, so a non-ASCII server name or message stays intact. A `server.properties` that is not UTF-8 (written by an older mc or by hand)
-  still reads, and changing one setting leaves every other line byte for byte as it was, line endings included.
+- **Windows, keeping the agent alive.** The scheduled task has no time limit and keeps running on battery, the agent reloads
+  itself when mcctl's code changes, servers it started keep running when the agent is uninstalled, and it runs without a console
+  window.

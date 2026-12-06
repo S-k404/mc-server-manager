@@ -1,6 +1,6 @@
 [project]
 name = "mcctl"
-version = "3.0.0"
+version = "3.1.0"
 description = "Run and manage Minecraft servers on your own machine: a CLI and a terminal dashboard"
 readme = "README.md"
 license = "MIT"
