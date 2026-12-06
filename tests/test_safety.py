@@ -30,9 +30,21 @@ def hold(name, seconds=60):
 
 
 def kill_holder(proc):
-    """Kill a holder the way a crash does (no cleanup runs)."""
+    """Kill a holder the way a crash does (no cleanup runs), and return only when it and everything it started are gone.
+    On Windows `sys.executable` in a venv is a launcher that runs the real interpreter as its child: `proc.kill()` and `proc.wait()`
+    deal with the launcher alone, and the child (the real holder of the lock) dies a moment later."""
+    try:
+        family = psutil.Process(proc.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        family = []
+    for child in family:
+        try:
+            child.kill()
+        except psutil.NoSuchProcess:
+            pass
     proc.kill()
     proc.wait()
+    psutil.wait_procs(family, timeout=10)
 
 
 @pytest.fixture
