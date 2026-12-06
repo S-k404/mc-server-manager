@@ -38,7 +38,7 @@ def _path(s):
 def pending(s):
     """{'action', 'at', 'id'} while a countdown is running for this server, else None."""
     try:
-        data = json.loads(_path(s).read_text())
+        data = json.loads(_path(s).read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
     return data if data.get("action") in ACTIONS and data.get("at", 0) > 0 else None

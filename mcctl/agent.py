@@ -94,7 +94,7 @@ def set_schedule(s, kind, value):
 # ---------- state ----------
 def load_state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        return json.loads(STATE_FILE.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}
 
@@ -105,7 +105,7 @@ def save_state(state):
 
 def log(msg):
     LOG_FILE.parent.mkdir(exist_ok=True)
-    with open(LOG_FILE, "a") as f:
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
 
 
@@ -301,7 +301,7 @@ def next_delay():
 
 def run_forever():
     """Entry point for launchd / Task Scheduler. Holds a lock so only one agent runs."""
-    lock = open(ROOT / ".mc-agent.lock", "w+")
+    lock = open(ROOT / ".mc-agent.lock", "w+", encoding="utf-8")
     try:
         platform.lock_fd(lock.fileno(), blocking=False)
     except (BlockingIOError, PermissionError, OSError):
@@ -504,7 +504,7 @@ def install_systemd():
         die("systemctl not found; run `mc agent run` under your own supervisor.")
     LOG_FILE.parent.mkdir(exist_ok=True)
     UNIT.parent.mkdir(parents=True, exist_ok=True)
-    UNIT.write_text(unit_text())
+    UNIT.write_text(unit_text(), encoding="utf-8")
     _systemctl("daemon-reload")
     r = _systemctl("enable", "--now", UNIT_NAME)
     if r.returncode != 0:

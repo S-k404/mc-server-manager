@@ -122,7 +122,7 @@ def status(p):
     if p.is_dir():
         return "verified" if (p / "level.dat").exists() else "corrupt"
     try:
-        data = json.loads(sidecar(p).read_text())
+        data = json.loads(sidecar(p).read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return "unverified"
     if data.get("size") != p.stat().st_size:

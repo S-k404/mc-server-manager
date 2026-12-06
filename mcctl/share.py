@@ -90,7 +90,7 @@ def bonjour_args(name, port, hostname, ip):
 
 def _state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        return json.loads(STATE_FILE.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}
 

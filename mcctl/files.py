@@ -71,7 +71,7 @@ def validate(s, p, text):
             die(f"instance.json must be valid JSON: {e}")
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "instance.json"
-            probe.write_text(json.dumps(data))
+            probe.write_text(json.dumps(data), encoding="utf-8")
             try:
                 config.load(probe)
             except config.ConfigError as e:

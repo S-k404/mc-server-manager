@@ -119,7 +119,7 @@ def check(raw, text):
 
 def _cache():
     try:
-        return json.loads(CACHE.read_text())
+        return json.loads(CACHE.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}
 

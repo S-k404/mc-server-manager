@@ -40,7 +40,7 @@ def require_modded(s):
 def read_lock(s):
     p = s.dir / LOCK
     try:
-        data = json.loads(p.read_text())
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}, []
     return {k: ModEntry(**v) for k, v in data.get("mods", {}).items()}, data.get("manual", [])
