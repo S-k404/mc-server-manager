@@ -19,6 +19,16 @@ async def ready(app, pilot, seconds=15):
     raise AssertionError("dashboard did not become ready")
 
 
+async def until(pilot, condition, what, seconds=15):
+    """Wait until `condition()` is true instead of sleeping a fixed time: a scroll animation or a layout pass that fits a fixed
+    pause on a Mac ran past it on the slower Windows runner."""
+    for _ in range(int(seconds / 0.05)):
+        if condition():
+            return
+        await pilot.pause(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
 def test_command_list_comes_from_the_real_cli():
     top = tui.mc_top_level()
     assert {"start", "stop", "game", "vpn", "cracked", "fly", "runtime", "doctor"} <= top
@@ -544,20 +554,24 @@ def test_dropdown_list_stays_on_screen_in_a_short_terminal(monkeypatch):
         async with app.run_test(size=(100, 26)) as pilot:
             await ready(app, pilot)
             app.push_screen(NewServer())
-            await pilot.pause(1.0)
+            await until(pilot, lambda: isinstance(app.screen, NewServer) and app.screen.query("#runtime"), "the new-server dialog")
             dlg = app.screen
             dlg.query_one("#advanced", Collapsible).collapsed = False
-            await pilot.pause(0.4)
             runtime = dlg.query_one("#runtime", Select)
-            runtime.scroll_visible()
-            await pilot.pause(0.3)
+
+            def on_screen(w):
+                return w.region.height > 0 and w.region.y >= 0 and w.region.bottom <= app.screen.size.height
+
+            await until(pilot, lambda: runtime.size.height > 0, "the advanced options to open")
+            runtime.scroll_visible(animate=False)               # an animated scroll outlasted a fixed pause on the Windows runner
+            await until(pilot, lambda: on_screen(runtime), "the runtime selector to scroll into view")
             await pilot.click("#runtime")
-            await pilot.pause(0.3)
             overlay = runtime.query_one(SelectOverlay)
-            assert runtime.expanded and overlay.region.y >= 0 and overlay.region.bottom <= app.screen.size.height
+            await until(pilot, lambda: runtime.expanded and overlay.region.height > 0, "the runtime dropdown to open")
+            await pilot.pause()
+            assert on_screen(overlay)
             await pilot.click(overlay, offset=(3, 2))                 # second option: Docker container
-            await pilot.pause(0.2)
-            assert runtime.value == "docker" and not runtime.expanded
+            await until(pilot, lambda: runtime.value == "docker" and not runtime.expanded, "Docker to be picked")
     run(go())
 
 
