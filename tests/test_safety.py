@@ -11,6 +11,7 @@ import types
 import zipfile
 from pathlib import Path
 
+import psutil
 import pytest
 
 from mcctl import agent, atomic, backups, cli, config, core, errlog, platform, players, servers, uuidmigrate, winrunner
@@ -28,13 +29,30 @@ def hold(name, seconds=60):
     return proc
 
 
+def kill_holder(proc):
+    """Kill a holder the way a crash does (no cleanup runs), and return only when it and everything it started are gone.
+    On Windows `sys.executable` in a venv is a launcher that runs the real interpreter as its child: `proc.kill()` and `proc.wait()`
+    deal with the launcher alone, and the child (the real holder of the lock) dies a moment later."""
+    try:
+        family = psutil.Process(proc.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        family = []
+    for child in family:
+        try:
+            child.kill()
+        except psutil.NoSuchProcess:
+            pass
+    proc.kill()
+    proc.wait()
+    psutil.wait_procs(family, timeout=10)
+
+
 @pytest.fixture
 def holders():
     procs = []
     yield lambda name, seconds=60: procs.append(hold(name, seconds)) or procs[-1]
     for p in procs:
-        p.kill()
-        p.wait()
+        kill_holder(p)
 
 
 @pytest.fixture
@@ -191,11 +209,22 @@ def test_a_killed_holder_never_leaves_a_stale_lock(make_server, holders):
     s = make_server()
     proc = holders(s.name)
     assert s.busy()
-    proc.kill()                                                              # crash, power loss, kill -9: no cleanup runs
-    proc.wait()
+    kill_holder(proc)                                                        # crash, power loss, kill -9: no cleanup runs
     assert s.busy() is None
     with s.op_lock("stopping", wait=1):                                      # the OS released it with the process
         pass
+
+
+def test_killing_a_holder_leaves_nothing_of_it_running(make_server, holders):
+    """On Windows a venv's python.exe is only a launcher: it starts the real interpreter as its child, so killing the launcher alone
+    leaves the child, and the lock it holds, alive for a moment. Checking the lock at once afterwards then fails now and then."""
+    for i in range(5):
+        s = make_server(f"gone-{i}")
+        proc = holders(s.name)
+        family = [psutil.Process(proc.pid), *psutil.Process(proc.pid).children(recursive=True)]
+        kill_holder(proc)
+        assert [p.pid for p in family if p.is_running()] == []
+        assert s.busy() is None
 
 
 def test_a_server_that_vanished_is_a_clear_error(make_server):
