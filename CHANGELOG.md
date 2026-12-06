@@ -9,6 +9,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - **Windows, text files.** `server.properties`, the logs and mc's own files are read and written as UTF-8 instead of the Windows code
   page, so a non-ASCII server name or message stays intact. A `server.properties` that is not UTF-8 (written by an older mc or by hand)
   still reads, and changing one setting leaves every other line byte for byte as it was, line endings included.
+- **Windows, without administrator rights.** `mc agent install` no longer fails with "Access is denied" for a user who is not an
+  administrator: the task then starts the agent when that user logs on, instead of when any user does.
 
 ## [3.1.0] - 2026-12-06
 

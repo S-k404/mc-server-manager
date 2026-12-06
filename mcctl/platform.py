@@ -126,6 +126,21 @@ def _windows_sid():
     return found.group(0).decode() if found else None
 
 
+def windows_account():
+    """The account this process runs as, `DOMAIN\\user`, or None. Asked of Windows rather than read from USERNAME and USERDOMAIN,
+    which a launcher that starts a process as another user can leave as they were for the first. Not read from `whoami`: it prints
+    in the console's code page, which turns an accented name into something else."""
+    try:
+        import ctypes
+        size = ctypes.c_ulong(512)
+        name = ctypes.create_unicode_buffer(size.value)
+        if ctypes.windll.secur32.GetUserNameExW(2, name, ctypes.byref(size)):          # 2 = NameSamCompatible: DOMAIN\user
+            return name.value or None
+    except (AttributeError, OSError):                                                  # not Windows
+        pass
+    return None
+
+
 def _system32(name):
     """Windows' own tool, not whatever has the same name on PATH (Git for Windows ships another whoami)."""
     return os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", name)
