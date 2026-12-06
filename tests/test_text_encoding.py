@@ -142,7 +142,7 @@ def set_prop_leaves_other_lines_alone():
 @case
 def set_prop_writes_utf8():
     s = server("c", b"difficulty=easy\n")
-    s.set_prop("motd", "Café 世界")
+    s.set_prop("motd", "Caf\u00e9 \u4e16\u754c")
     return {"disk": disk(s), "read_back": s.prop("motd")}
 
 
@@ -194,14 +194,14 @@ def metrics_log_survives_bytes_that_are_not_text():
 @case
 def agent_log_is_utf8():
     from mcctl import agent
-    agent.log("backed up Café 世界")
+    agent.log("backed up Caf\u00e9 \u4e16\u754c")
     return agent.LOG_FILE.read_bytes().hex()
 
 
 @case
 def error_log_is_utf8():
     from mcctl import errlog
-    errlog.record(ValueError("Café 世界"), ["info"])
+    errlog.record(ValueError("Caf\u00e9 \u4e16\u754c"), ["info"])
     return errlog.LOG.read_bytes().hex()
 
 
@@ -223,6 +223,7 @@ def child(tmp_path_factory):
     env = {**os.environ, "MC_HOME": str(tmp_path_factory.mktemp("mc-encoding-home")), "MC_REPO": str(REPO),
            "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "C", "LANG": "C"}       # LC_ALL is ignored on Windows: cp1252 there
     env.pop("PYTHONIOENCODING", None)
+    assert CHILD.isascii()      # on Linux the child decodes its command line in the C locale, so a non-ASCII character in `-c` cannot start
     done = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True, timeout=180)
     assert done.returncode == 0, done.stderr.decode("utf-8", "replace")[-3000:]
     out = json.loads(done.stdout)
