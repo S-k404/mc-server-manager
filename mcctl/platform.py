@@ -126,6 +126,16 @@ def _windows_sid():
     return found.group(0).decode() if found else None
 
 
+def windows_account():
+    """The account this process runs as, `DOMAIN\\user`, or None. Asked of Windows rather than read from USERNAME and USERDOMAIN,
+    which a launcher that starts a process as another user can leave as they were for the first."""
+    try:
+        out = subprocess.run([_system32("whoami.exe")], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return None
+    return out if "\\" in out else None
+
+
 def _system32(name):
     """Windows' own tool, not whatever has the same name on PATH (Git for Windows ships another whoami)."""
     return os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", name)

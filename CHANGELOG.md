@@ -5,6 +5,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Windows, without administrator rights.** `mc agent install` no longer fails with "Access is denied" for a user who is not an
+  administrator: the task then starts the agent when that user logs on, instead of when any user does.
+
 ## [3.1.0] - 2026-12-06
 
 The first public version: a command line and a dashboard for running Minecraft servers on your own machine.

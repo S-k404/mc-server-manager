@@ -514,24 +514,65 @@ def install_systemd():
     info("  Turn things on per server: mc set autostart on | mc set keep_alive on | mc schedule backup 6h")
 
 
+def _register_windows_task_xml(xml_text):
+    """Create the agent task, or replace it, from a task definition. Returns what schtasks said."""
+    xml_path = LOG_FILE.parent / ".mc-agent-task.xml"
+    try:
+        xml_path.write_bytes(xml_text.encode("utf-16"))
+        return _schtasks("/Create", "/F", "/TN", WIN_TASK_NAME, "/XML", str(xml_path))
+    finally:
+        xml_path.unlink(missing_ok=True)
+
+
+def _one_users_task_xml(account, program, arguments):
+    """The agent task for `schtasks /XML`, started when `account` logs on and no one else. `schtasks /SC ONLOGON` means "when any
+    user logs on", which Windows lets only an administrator register; one user's own logon is open to that user."""
+    ns = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+
+    def add(parent, name, text=None):
+        element = ET.SubElement(parent, f"{{{ns}}}{name}")
+        element.text = text
+        return element
+
+    ET.register_namespace("", ns)
+    task = ET.Element(f"{{{ns}}}Task", version="1.4")
+    trigger = add(add(task, "Triggers"), "LogonTrigger")
+    add(trigger, "Enabled", "true")
+    add(trigger, "UserId", account)
+    principal = add(add(task, "Principals"), "Principal")
+    principal.set("id", "Author")
+    add(principal, "UserId", account)
+    add(principal, "LogonType", "InteractiveToken")
+    add(principal, "RunLevel", "LeastPrivilege")
+    add(task, "Settings")                          # _relax_windows_task_xml fills it
+    actions = add(task, "Actions")
+    actions.set("Context", "Author")
+    command = add(actions, "Exec")
+    add(command, "Command", program)
+    add(command, "Arguments", arguments)
+    add(command, "WorkingDirectory", str(ROOT))
+    return _relax_windows_task_xml(ET.tostring(task, encoding="unicode"))
+
+
 def install_windows_task():
     LOG_FILE.parent.mkdir(exist_ok=True)
     # Task Scheduler gives a program none of what mc.cmd sets, and schtasks can't set it: mc_agent.py does, then runs the agent
-    cmd = f'"{python_bin()}" "{ROOT / "mc_agent.py"}"'
-    r = _schtasks("/Create", "/F", "/SC", "ONLOGON", "/TN", WIN_TASK_NAME, "/TR", cmd)
-    if r.returncode != 0:
-        die(f"schtasks refused to register the agent: {(r.stderr or r.stdout).strip()}")
-    q = _schtasks("/Query", "/TN", WIN_TASK_NAME, "/XML")
-    if q.returncode == 0 and isinstance(q.stdout, str) and "<Task" in q.stdout:
-        updated_xml = _relax_windows_task_xml(q.stdout)
-        xml_path = LOG_FILE.parent / ".mc-agent-task.xml"
-        try:
-            xml_path.write_bytes(updated_xml.encode("utf-16"))
-            r2 = _schtasks("/Create", "/F", "/TN", WIN_TASK_NAME, "/XML", str(xml_path))
+    program, arguments = python_bin(), f'"{ROOT / "mc_agent.py"}"'
+    r = _schtasks("/Create", "/F", "/SC", "ONLOGON", "/TN", WIN_TASK_NAME, "/TR", f'"{program}" {arguments}')
+    if r.returncode == 0:
+        q = _schtasks("/Query", "/TN", WIN_TASK_NAME, "/XML")
+        if q.returncode == 0 and isinstance(q.stdout, str) and "<Task" in q.stdout:
+            r2 = _register_windows_task_xml(_relax_windows_task_xml(q.stdout))
             if r2.returncode != 0:
                 die(f"schtasks refused to update agent task settings: {(r2.stderr or r2.stdout).strip()}")
-        finally:
-            xml_path.unlink(missing_ok=True)
+    else:
+        refused = (r.stderr or r.stdout).strip()
+        account = platform.windows_account()
+        r = _register_windows_task_xml(_one_users_task_xml(account, program, arguments)) if account else None
+        if r is None or r.returncode != 0:
+            why = f" ({(r.stderr or r.stdout).strip()})" if r is not None else ""
+            die(f"schtasks refused to register the agent: {refused}{why}")
+        info("  Registered for your account only: a task for every user's logon needs administrator rights.")
     _schtasks("/Run", "/TN", WIN_TASK_NAME)
     ok("Background agent installed as a Windows Task Scheduler job (runs at logon).")
     info("  Turn things on per server: mc set autostart on | mc set keep_alive on | mc schedule backup 6h")
