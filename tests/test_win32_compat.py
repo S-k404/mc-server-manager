@@ -361,6 +361,16 @@ def _agent_processes_from(folder):
     return out
 
 
+def _scheduled_agent_processes_from(folder):
+    """The scheduled agent itself (`mc_agent.py` in `folder`), not the servers it started: a server's java.exe also has the app
+    folder in its command line, and it is meant to outlive the agent."""
+    return [p for p in _agent_processes_from(folder) if "mc_agent.py" in " ".join(p.info["cmdline"] or [])]
+
+
+def _describe(procs):
+    return [(p.pid, " ".join(p.info["cmdline"] or [])[:200]) for p in procs]
+
+
 def _pick_ci_jdk():
     candidates = [
         os.environ.get("JAVA_HOME_25_X64"),
@@ -514,11 +524,15 @@ def test_uninstall_keeps_agent_started_servers_running(tmp_path_factory, monkeyp
         ), pid_info
 
         agent.uninstall()
-        assert wait_for(lambda: not _agent_processes_from(app), 20), "the agent outlived `mc agent uninstall`"
+        assert wait_for(lambda: not _scheduled_agent_processes_from(app), 20), (
+            "the agent outlived `mc agent uninstall`: " + repr(_describe(_scheduled_agent_processes_from(app)))
+        )
 
         runner = pid_info["pid"]
         java_pid = pid_info["java_pid"]
-        assert psutil.pid_exists(runner) and psutil.Process(runner).is_running(), "mc agent uninstall killed winrunner"
+        assert psutil.pid_exists(runner) and psutil.Process(runner).is_running(), (
+            "mc agent uninstall killed winrunner; still running under the app folder: " + repr(_describe(_agent_processes_from(app)))
+        )
         assert psutil.pid_exists(java_pid) and psutil.Process(java_pid).is_running(), "mc agent uninstall killed the Minecraft server"
         assert not (srv / ".mc" / "exit").exists()
     finally:
@@ -577,6 +591,11 @@ def test_mc_agent_launcher_reloads_mcctl_on_code_change_exit(tmp_path, monkeypat
 
     monkeypatch.setattr(runpy, "run_module", fake_run_module)
     monkeypatch.setattr(sys, "argv", [str(launcher)])
+    # the launcher sets MC_HOME/PYTHONPATH and edits sys.path for the whole process; undo that after the test so later tests
+    # (and the subprocesses they start) don't inherit a folder that no longer exists
+    monkeypatch.setenv("MC_HOME", os.environ.get("MC_HOME", ""))
+    monkeypatch.setenv("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+    monkeypatch.setattr(sys, "path", list(sys.path))
     saved_modules = {k: v for k, v in sys.modules.items() if k == "mcctl" or k.startswith("mcctl.")}
     try:
         runpy.run_path(str(launcher), run_name="__main__")
