@@ -6,7 +6,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- **Menu bar icon (macOS).** `mc menubar` shows a status dot and the player count, with pages for servers, players and the VPN.
+- **Menu bar icon (macOS).** `mc menubar` shows a status dot and the player count, with pages for players, the network, the system and recent activity.
 - **Mod checks before launch.** `mc start` refuses a server with blocking mod problems (`--force-mods` overrides), keeps the last set
   of mods that booted (`mc mods rollback --good`), and `mc crash` names the mod behind a crash.
 - **`mc pregen` and `mc tune`.** Pre-generate the world around spawn with Chunky; `mc tune` checks performance mods and warns about
