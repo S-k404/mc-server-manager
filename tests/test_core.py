@@ -132,7 +132,8 @@ def test_crash_summary_clean_exit_ignores_startup_stderr(make_server):
 
 
 def test_crash_summary_attributes_stack_frame_to_jar(make_server):
-    import json, zipfile
+    import json
+    import zipfile
     s = make_server()
     s.state_dir.mkdir()
     (s.state_dir / "started").write_text("0")

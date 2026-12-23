@@ -83,9 +83,12 @@ def test_completion_never_raises_and_is_quick_without_servers_or_files(monkeypat
 
 
 def test_the_shell_protocol_answers_for_a_player(box, monkeypatch):
-    import subprocess, sys, os
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
     env = {**os.environ, "_MC_COMPLETE": "complete_bash", "COMP_WORDS": "mc ban S", "COMP_CWORD": "2", "MC_HOME": str(core.ROOT)}
-    out = subprocess.run([sys.executable, "-m", "mcctl"], env=env, capture_output=True, text=True, cwd=str(cli.__file__).rsplit("/mcctl", 1)[0]).stdout
+    out = subprocess.run([sys.executable, "-m", "mcctl"], env=env, capture_output=True, text=True, cwd=str(Path(cli.__file__).resolve().parent.parent)).stdout
     assert out.split() == ["Steve"]
 
 

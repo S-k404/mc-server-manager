@@ -1,6 +1,9 @@
 """Tests for macOS-specific optimizations: APFS CoW cloning, caffeinate sleep prevention,
 memory pressure caching, CPU identification, and tmux binary detection."""
 import shutil
+import sys
+
+import pytest
 
 from mcctl import platform
 
@@ -29,7 +32,7 @@ def test_apfs_clone_file_and_tree(tmp_path):
 
     # Clone single file
     dst_file = tmp_path / "dst_a.txt"
-    res = platform.clone_file(src / "a.txt", dst_file)
+    platform.clone_file(src / "a.txt", dst_file)
     assert dst_file.is_file()
     assert dst_file.read_text() == "file A"
 
@@ -107,6 +110,7 @@ def test_cpu_name_caching(monkeypatch):
     assert platform.cpu_name() == "Apple M3 Max"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="tmux is not used on Windows; the paths it checks are POSIX paths")
 def test_tmux_path_discovery(monkeypatch, tmp_path):
     monkeypatch.setattr(platform, "IS_WIN", False)                  # Windows looks no further than PATH
     # If shutil.which finds it, returns it

@@ -191,7 +191,7 @@ def test_cli_commands_with_spinners_and_batch(monkeypatch):
 def test_additional_cli_commands_with_spinners(monkeypatch):
     from typer.testing import CliRunner
     from mcctl.cli import app
-    from mcctl import datapacks, modnotes, mods, support
+    from mcctl import datapacks, modnotes, support
 
     class DummyServer:
         name = "test"

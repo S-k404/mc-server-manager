@@ -521,6 +521,8 @@ def test_uninstall_keeps_agent_started_servers_running(tmp_path_factory, monkeyp
     monkeypatch.setattr(agent, "WIN_TASK_NAME", "mc-pytest-agent-srv")
     pid_file = srv / ".mc" / "pid"
     pid_info = {}
+    # The agent autostarts only after a boot it can tell (a saved boot time unlike this one; see agent.fresh_boot).
+    (app / ".mc-agent.json").write_text(json.dumps({"boot": 0}), encoding="utf-8")
     try:
         agent.install()
         assert wait_for(lambda: pid_file.exists(), 45), (app / "logs" / "agent.log").read_text(errors="replace")

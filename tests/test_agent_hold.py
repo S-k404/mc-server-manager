@@ -216,6 +216,7 @@ def test_the_agent_log_never_raises_and_rotates(monkeypatch, tmp_path):
     agent.log("nowhere to write this")                                       # no exception
 
 
+@pytest.mark.skipif(os.name == "nt", reason="symlinks and utime(follow_symlinks=False) are POSIX-only")
 def test_code_stamp_skips_editor_leftovers_and_vanished_files(monkeypatch, tmp_path):
     (tmp_path / "a.py").write_text("x")
     os.utime(tmp_path / "a.py", (1000, 1000))

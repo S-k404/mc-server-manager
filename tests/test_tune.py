@@ -183,7 +183,7 @@ def test_compact_headers_are_reported_on_with_java_25(make_server):
 
 def test_compact_headers_switched_off_say_how_to_turn_them_on(make_server):
     s = make_server("main", java_major=25, compact_headers=False)
-    [(style, text)] = [l for l in tune.lines(s, tune.check(s)) if "compact" in l[1]]
+    [(style, text)] = [line for line in tune.lines(s, tune.check(s)) if "compact" in line[1]]
     assert style == "yellow" and text.startswith("[!] Java 25: compact object headers are off")
     assert "mc -s main set compact_headers true" in text and "restart" in text
 

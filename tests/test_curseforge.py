@@ -1,5 +1,4 @@
 """Tests for CurseForge API integration, security masking, fingerprinting, and mod installation."""
-import json
 from pathlib import Path
 import pytest
 from typer.testing import CliRunner

@@ -910,6 +910,7 @@ def test_a_setting_only_makes_a_notification_when_it_has_news(monkeypatch):
         assert bool(notes) is expected, (action, message)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the menu bar and its Terminal script are macOS-only")
 def test_copy_and_dashboard_buttons(make_server, monkeypatch):
     make_server("pytest-a")
     copied, ran = [], []
@@ -922,6 +923,7 @@ def test_copy_and_dashboard_buttons(make_server, monkeypatch):
     assert script[-1].startswith('tell application "Terminal" to do script "') and script[-1].endswith("/mc -s pytest-a\"")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the menu bar and its Terminal script are macOS-only")
 def test_the_terminal_script_survives_a_folder_name_with_spaces_and_quotes(monkeypatch):
     monkeypatch.setattr(menubar, "ROOT", core.ROOT.parent / 'Minecraft "Local"')
     activate, run = menubar.terminal_script("main")

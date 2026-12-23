@@ -7,6 +7,7 @@ import typer
 import typer.core
 from rich.console import Console
 from rich.markup import escape
+from rich.progress import ProgressColumn
 from rich.table import Table
 from rich.text import Text
 
@@ -17,14 +18,10 @@ from .resources import Sampler, fmt_uptime
 
 console = Console(highlight=False)
 # `[ok]` and `[x]` would be read as Rich markup tags and vanish: escape them
-# `[ok]` and `[x]` would be read as Rich markup tags and vanish: escape them
 GOOD = "[green]" + escape("[ok]") + "[/]"
 FAIL = "[red]" + escape("[x]") + "[/]"
 OK, BAD = escape("[ok]"), escape("[x]")
 STATE = {"target": None}
-
-
-from rich.progress import ProgressColumn
 
 
 class CircleProgressColumn(ProgressColumn):

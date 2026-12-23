@@ -403,7 +403,6 @@ def find_entry(s, name):
 def add_jar(s, src):
     """Copy a mod/plugin .jar you downloaded yourself (CurseForge, GitHub, ...) into mods/ or plugins/. Never overwrites."""
     import os
-    import shutil
     import zipfile
     from pathlib import Path
     require_modded(s)
