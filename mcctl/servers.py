@@ -5,10 +5,10 @@ import shutil
 import time
 from datetime import datetime
 
-from . import backups, config, events, loaders, mods, platform, provision, share, voice
+from . import backups, config, events, game, loaders, moderation, mods, platform, provision, share, voice
 from . import container as dk
-from .core import (BACKUPS, NAME_RE, SERVERS, Server, all_servers, die, free_port, get_server, info, ok,
-                   port_open, progress, save_setting, setting, tmux, used_ports, warn)
+from .core import (BACKUPS, MCSERVE_KEY, MCSERVE_MARKER, NAME_RE, SERVERS, Server, all_servers, die, dir_size, free_port,
+                   get_server, info, need_gb, ok, port_open, progress, require_disk, save_setting, setting, tmux, used_ports, warn)
 from .platform import total_ram_gb
 
 # Runs the server, then records its exit code so we can tell a crash from a clean stop.
@@ -16,16 +16,47 @@ RUNNER = 'mkdir -p .mc; rm -f .mc/exit; "$@"; echo $? > .mc/exit'
 
 
 # ---------- lifecycle ----------
-def start(s, wait=True):
+def _preflight_mods(s):
+    """Refuse to launch a modded server that already has blocking mod errors, before Java touches the world."""
+    if not s.loader_info.content or not s.mods_dir.is_dir():
+        return
+    from . import moddoctor
+    probs = moddoctor.problems(moddoctor.check(s))
+    if not probs:
+        return
+    first = probs[0]
+    hints = [f"Fix automatically: mc -s {s.name} mods doctor --fix"]
+    if mods.has_good(s):
+        hints.append(f"Restore working mods: mc -s {s.name} mods rollback --good")
+    elif mods.snapshots(s):
+        hints.append(f"Undo last change: mc -s {s.name} mods rollback")
+    hints.append(f"Start anyway: mc -s {s.name} start --force-mods")
+    die(f"Blocked starting '{s.name}': {len(probs)} mod problem(s) found ({first.message}).  " + " | ".join(hints))
+
+
+def start(s, wait=True, force_mods=False):
+    s.refuse_if_mcserve()                     # mcserve started it, so mcserve owns it (and a stale marker never blocks a start)
     with s.op_lock("starting"):               # held while launching, not while waiting for it to come up
+        s.refuse_if_mcserve()                 # again inside the lock: mcserve takes the same lock to start a world
         if s.up():
+            from . import menubar                            # a server that was already up (started before the icon existed) gets its icon too
+            menubar.ensure_running()
             return ok(f"'{s.name}' is already running.")
+        if not force_mods:
+            _preflight_mods(s)
         others = used_ports(exclude=s.name)
         if s.port in others:
             die(f"Port {s.port} belongs to another server. Change it: mc -s {s.name} set server-port <n>")
         if port_open("127.0.0.1", s.port, 0.5):
-            die(f"Port {s.port} is in use by another program.")
+            die(f"port {s.port} is in use by another program (mcserve?)")
+        rcon_port = s.inst.rcon_port or int(s.prop("rcon.port", "0") or 0)
+        if rcon_port and port_open("127.0.0.1", rcon_port, 0.5):    # checked before ensure_rcon touches server.properties
+            die(f"port {rcon_port} is in use by another program (mcserve?)")
         s.ensure_rcon(others)
+        try:
+            moderation.sweep(s)                              # a temporary ban whose time ran out while the server was off
+        except Exception as e:                               # noqa: BLE001 - never let this keep a server from starting
+            warn(f"Couldn't lift the ended bans: {e}")
         inst = s.inst
         running = [x for x in all_servers() if x.up()]
         need = sum(x.inst.ram_gb for x in running) + inst.ram_gb
@@ -56,6 +87,8 @@ def start(s, wait=True):
                  "/bin/sh", "-c", RUNNER, "mc-run", *s.launch_argv(java))
         s.update(desired="running")
         events.add(s.name, "start", "started")
+        from . import menubar                                # the menu bar icon (macOS) shows up with the first server
+        menubar.ensure_running()
     if not wait:
         return ok(f"'{s.name}' is starting.")
     progress(f"Starting '{s.name}'")
@@ -63,9 +96,19 @@ def start(s, wait=True):
         if not s.up():
             progress("\n")
             summary = crash_summary(s)
-            die(f"'{s.name}' crashed while starting. {summary['headline']}  (details: mc -s {s.name} crash)")
+            extra = []
+            if summary.get("suspect_jars"):
+                jar = summary["suspect_jars"][0]
+                extra.append(f"disable {jar}: mc -s {s.name} mods disable {jar}")
+            if mods.has_good(s):
+                extra.append(f"restore working mods: mc -s {s.name} mods rollback --good")
+            elif mods.snapshots(s):
+                extra.append(f"undo last mod change: mc -s {s.name} mods rollback")
+            hint = ("  Try: " + " | ".join(extra)) if extra else ""
+            die(f"'{s.name}' crashed while starting. {summary['headline']}  (details: mc -s {s.name} crash){hint}")
         if s.listening(0.5):
             progress("\n")
+            mods.mark_good(s)
             return ok(f"'{s.name}' is up on port {s.port}" + (" (Docker)." if s.docker else "."))
         progress(".")
         time.sleep(1)
@@ -73,15 +116,27 @@ def start(s, wait=True):
     warn(f"Still starting after 4 minutes. Check: mc -s {s.name} console")
 
 
-def stop(s, backup=None, wait=True):
+STOP_GRACE = 120      # seconds a server gets to save its world and exit after "stop"
+STOP_RESEND = 30      # a "stop" typed while the server was still loading, or eaten by a busy console, is said again this often
+KILL_GRACE = 5        # seconds the processes of a force-stopped server get to leave on their own before they are killed
+
+
+def stop(s, backup=None, wait=True, force=False):
+    """Stop and save. A backup first is a courtesy: if it can't be made (no disk space, another backup running, a slow flush) the
+    server is stopped anyway, because the world is saved on stop. `force=True` kills a server that has not stopped after STOP_GRACE."""
+    s.refuse_if_mcserve()
     with s.op_lock("stopping"):
+        s.refuse_if_mcserve()
         s.update(desired="stopped")
         if not s.up():
             return ok(f"'{s.name}' is not running.")
         inst = s.inst
         if (inst.autobackup if backup is None else backup) and s.accepting():
-            backups.make_backup(s)
-            backups.prune(s, inst.backup_keep, quiet=True)
+            try:
+                backups.make_backup(s)
+                backups.prune(s, inst.backup_keep, quiet=True)
+            except Exception as e:           # noqa: BLE001 - nothing about a backup may keep a server from stopping
+                warn(f"No backup before stopping '{s.name}': {e} Stopping it anyway; the world is saved when it stops.")
         try:
             s.run("stop", wait=0.5)
         except Exception:
@@ -89,15 +144,24 @@ def stop(s, backup=None, wait=True):
         if not wait:
             return ok(f"'{s.name}' is stopping.")
         progress(f"Stopping '{s.name}' (saving world)")
-        for _ in range(120):
+        for waited in range(STOP_GRACE):
             if not s.up():
                 progress("\n")
                 events.add(s.name, "stop", "stopped")
                 return ok(f"'{s.name}' stopped.")
+            if waited and waited % STOP_RESEND == 0:
+                try:
+                    s.send("stop")           # still up: say it again (harmless to a server that is already saving)
+                except Exception:            # noqa: BLE001
+                    pass
             progress(".")
             time.sleep(1)
         progress("\n")
-        die(f"'{s.name}' did not stop within 2 minutes. Force it with: mc -s {s.name} kill")
+        span = f"{STOP_GRACE // 60} minutes" if STOP_GRACE % 60 == 0 else f"{STOP_GRACE} seconds"
+        if not force:
+            die(f"'{s.name}' did not stop within {span}. Force it with: mc -s {s.name} stop --force   (or: mc -s {s.name} kill)")
+        warn(f"'{s.name}' did not stop within {span}; forcing it.")
+        kill(s)
 
 
 def restart(s):
@@ -107,6 +171,7 @@ def restart(s):
 
 def kill(s):
     """Force-stop a hung server (unsaved progress since the last autosave is lost)."""
+    s.refuse_if_mcserve()
     s.update(desired="stopped")
     if not s.up():
         return ok(f"'{s.name}' is not running.")
@@ -116,9 +181,28 @@ def kill(s):
         from . import winrunner
         winrunner.kill_process(s)
     else:
+        procs = s.pane_processes()                      # asked before the session goes: afterwards nobody can say which were its own
         tmux("kill-session", "-t", f"={s.session}")
+        stuck = end_processes(procs)                    # a hung JVM ignores the hang-up tmux sends, and would keep the port and the world
+        if stuck:
+            die(f"'{s.name}' is still running (process {', '.join(str(p.pid) for p in stuck)} would not end). Try: kill -9 {stuck[0].pid}")
     events.add(s.name, "kill", "force-stopped")
     ok(f"'{s.name}' force-stopped.")
+
+
+def end_processes(procs, grace=None):
+    """Wait `grace` seconds for these psutil processes to exit, kill the ones that haven't, return those that are still alive."""
+    if not procs:
+        return []
+    import psutil
+    _, alive = psutil.wait_procs(procs, timeout=KILL_GRACE if grace is None else grace)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(alive, timeout=5)
+    return alive
 
 
 def launch_container(s):
@@ -150,6 +234,9 @@ def launch_container(s):
             # Docker publishes the port before the server is ready, so readiness comes from this check
             "--health-cmd", f"bash -c '</dev/tcp/127.0.0.1/{port}'", "--health-interval", "10s",
             "--health-timeout", "5s", "--health-retries", "3", "--health-start-period", "300s"]
+    if voice.installed(s):      # Docker publishes TCP only unless told otherwise, and the mod's audio is UDP
+        vp = voice.udp_port(s)
+        args += ["-p", f"{share.publish_host()}{vp}:{vp}/udp"]
     if platform.IS_LINUX:  # on a Mac, Docker Desktop maps file ownership itself
         args += ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
     dk.run(*args, image, "java", *s.java_flags())
@@ -174,16 +261,42 @@ EXIT_MEANINGS = {
 }
 
 
+_crash_cache = {}        # server name -> (what the answer was worked out from, the answer)
+
+
+def _sig(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
 def crash_summary(s):
-    """Best-effort explanation of the last crash."""
+    """Best-effort explanation of the last crash. The dashboard asks every second for a server that stays crashed; the answer is
+    worked out once per run and kept until the log, the crash reports or the exit code change."""
+    key = (s.started_at(), s.last_exit(), _sig(s.log_path), _sig(s.dir / "crash-reports"))
+    hit = _crash_cache.get(s.name)
+    if hit and hit[0] == key:
+        return dict(hit[1])
+    summary = _crash_summary(s)
+    _crash_cache[s.name] = (key, summary)
+    return dict(summary)
+
+
+def _crash_summary(s):
     started = s.started_at() or 0
     reports = sorted((s.dir / "crash-reports").glob("*.txt"), key=lambda p: p.stat().st_mtime) \
         if (s.dir / "crash-reports").exists() else []
     report = reports[-1] if reports and reports[-1].stat().st_mtime >= started - 5 else None
+    code = s.last_exit()
+    if code == 0 and report is None and s.state() != "crashed":
+        return {"exit": 0, "report": None, "headline": "Last run stopped cleanly (exit code 0).",
+                "suspects": [], "suspect_jars": [], "tail": []}
     text = report.read_text(encoding="utf-8", errors="replace") if report else ""
     log_tail = []
     if s.log_path.exists():
-        lines = s.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = game.tail_text(s.log_path).splitlines()          # the end of the log is all that is used, however big it has grown
         log_tail = [ln for ln in lines[-400:] if re.search(r"ERROR|FATAL|Exception|Caused by", ln)][-15:]
     haystack = text + "\n" + "\n".join(log_tail)
     suspects = []
@@ -193,8 +306,23 @@ def crash_summary(s):
                 name = name.strip().strip("'\"()").lower()
                 if name and name not in NOT_SUSPECTS and name not in suspects:
                     suspects.append(name)
+    suspect_jars = []
+    if s.loader_info.content and s.mods_dir.is_dir():
+        from . import moddoctor
+        metas = moddoctor.scan(s)
+        by_id = {id_.lower(): m.file for m in metas for id_ in m.ids()}
+        for name in suspects:
+            jar = by_id.get(name)
+            if jar and jar not in suspect_jars:
+                suspect_jars.append(jar)
+        culprit, _ = moddoctor.crash_culprit(s, text or "\n".join(log_tail))
+        if culprit:
+            if culprit not in suspect_jars:
+                suspect_jars.insert(0, culprit)
+            mod_id = next((m.id for m in metas if m.file == culprit and m.id), culprit)
+            if mod_id not in suspects:
+                suspects.insert(0, mod_id)
     desc = re.search(r"Description: (.+)", text)
-    code = s.last_exit()
     if desc:
         headline = desc.group(1).strip()
     elif log_tail:
@@ -204,7 +332,8 @@ def crash_summary(s):
                                      "No error found in logs.")
     if suspects:
         headline += f"  Suspected mod(s): {', '.join(suspects[:4])}"
-    return {"exit": s.last_exit(), "report": report, "headline": headline, "suspects": suspects, "tail": log_tail}
+    return {"exit": code, "report": report, "headline": headline, "suspects": suspects, "suspect_jars": suspect_jars,
+            "tail": log_tail}
 
 
 # ---------- create / clone / delete ----------
@@ -299,22 +428,37 @@ def create(name, version=None, loader="fabric", port=None, ram=4, offline=False,
 
 
 COPY_SKIP = {"world", "logs", "crash-reports", "usercache.json", "session.lock", ".fabric", "libraries",
-             "versions", ".mc", ".mc-lock", ".mc-config.lock"}
+             "versions", ".mc", ".mc-lock", ".mc-config.lock", ".DS_Store", MCSERVE_MARKER}
 
 
 def clone(src_name, name, port=None, with_world=False):
     src = get_server(src_name)
     check_new_name(name)
-    if with_world:
-        src.require_stopped("copy its world")
-    dst = Server(name)
-    worlds = {d.name for d in src.world_dirs()} | {src.world_name}
-    skip = (COPY_SKIP | worlds) - (worlds if with_world else set())
-    if src.loader_info.installer:                  # Quilt / Forge / NeoForge: the installer made libraries/, nothing re-downloads it
-        skip -= {"libraries", "versions"}
-    shutil.copytree(src.dir, dst.dir, ignore=lambda d, names: [n for n in names if n in skip and d == str(src.dir)])
     port = port or free_port()
-    dst.update(name=name, port=port, rcon_port=None, desired="stopped",
+    if not 1 <= port <= 65535:
+        die(f"Port {port} is out of range.")
+    if port in used_ports():
+        die(f"Port {port} belongs to another server.")
+    if port_open("127.0.0.1", port, 0.3):
+        die(f"Something on this machine is already using port {port}. Pick another: --port <n>")
+    dst = Server(name)
+    with src.op_lock("being copied"):                 # nothing backs up, starts or upgrades the original while it is read
+        if with_world:
+            src.require_stopped("copy its world")
+        world_dirs = src.world_dirs()
+        worlds = {d.name for d in world_dirs} | {src.world_name}
+        skip = (COPY_SKIP | worlds) - (worlds if with_world else set())
+        if src.loader_info.installer:              # Quilt / Forge / NeoForge: the installer made libraries/, nothing re-downloads it
+            skip -= {"libraries", "versions"}
+        size = dir_size(src.dir) - (0 if with_world else sum(dir_size(w) for w in world_dirs))
+        require_disk(SERVERS, need_gb(size), f"copy '{src.name}'")
+        try:
+            platform.clone_tree(src.dir, dst.dir, ignore=lambda d, names: [n for n in names if n in skip and d == str(src.dir)])
+        except BaseException:
+            shutil.rmtree(dst.dir, ignore_errors=True)   # the half copy we just started (the original is untouched)
+            raise
+    extra = {k: v for k, v in dst.inst.extra.items() if k != MCSERVE_KEY}   # mcserve's key names the original in its database
+    dst.update(name=name, port=port, rcon_port=None, desired="stopped", extra=extra,
                created=datetime.now().isoformat(timespec="seconds"))
     dst.set_prop("server-port", port)
     dst.set_prop("motd", f"\\u00a7a{name}")
@@ -326,8 +470,8 @@ def clone(src_name, name, port=None, with_world=False):
 
 def delete(name):
     s = get_server(name)
-    s.require_stopped("delete it")
     with s.op_lock("deleting"):
+        s.require_stopped("delete it")                # inside the lock: a start can't slip in between the check and the move
         if s.docker:
             dk.remove(s.container)  # the exited container still points at the folder we're about to move
         BACKUPS.mkdir(exist_ok=True)
@@ -342,14 +486,14 @@ def rename(name, new):
     """Rename a server: its folder, its backups, and every pointer to it (default, VPN address, dashboard)."""
     s = get_server(name)
     check_new_name(new)
-    s.require_stopped("rename it")
     kept = BACKUPS / new
     if kept.exists():
         die(f"backups/{new} already exists. Move or delete it first.")
-    if s.docker:
-        dk.remove(s.container)  # the exited container is named after the old server and mounts the old folder
     old_backups = s.backups_dir
     with s.op_lock("renaming"):                  # stays held while the folder moves (see platform.lock_path)
+        s.require_stopped("rename it")
+        if s.docker:
+            dk.remove(s.container)  # the exited container is named after the old server and mounts the old folder
         shutil.move(str(s.dir), str(SERVERS / new))
         if old_backups.exists():
             shutil.move(str(old_backups), str(kept))
@@ -366,15 +510,15 @@ def rename(name, new):
 def rename_world(s, new):
     """Rename the world: the folder (and Paper's Nether / End folders) and `level-name`."""
     check_world_name(new)
-    s.require_stopped("rename its world")
     old = s.world_name
     if new == old:
         die(f"The world is already called '{old}'.")
-    pairs = [(d, s.dir / (new + d.name.removeprefix(old))) for d in s.world_dirs()]
-    clash = [t for _, t in pairs if t.exists()] + ([s.dir / new] if (s.dir / new).exists() and not pairs else [])
-    if clash:
-        die(f"'{clash[0].name}' already exists in the server folder. Pick another name.")
     with s.op_lock("renaming the world"):
+        s.require_stopped("rename its world")
+        pairs = [(d, s.dir / (new + d.name.removeprefix(old))) for d in s.world_dirs()]
+        clash = [t for _, t in pairs if t.exists()] + ([s.dir / new] if (s.dir / new).exists() and not pairs else [])
+        if clash:
+            die(f"'{clash[0].name}' already exists in the server folder. Pick another name.")
         for src, dst in pairs:
             shutil.move(str(src), str(dst))
         s.set_prop("level-name", new)

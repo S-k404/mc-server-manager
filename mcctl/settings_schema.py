@@ -113,10 +113,14 @@ INSTANCE = [
     Setting("ram_gb", "Max RAM (GB)", "int", "mc", min=1, max=max(1, total_ram_gb() - 4)),
     Setting("gc", "Garbage collector", "choice", "mc", choices=("g1", "zgc"),
             help="g1 = tuned default. zgc = near-zero pauses but ~25% slower bursts and more memory. Restart to apply."),
+    Setting("compact_headers", "Compact object headers (Java 25+)", "bool", "mc",
+            help="Less memory per object; only used with Java 25+ and the g1 collector. Restart to apply."),
     Setting("runtime", "Runs in", "choice", "mc", choices=("native", "docker"),
             help="native = tmux + local Java; docker = a container using the same folder. Stop the server first."),
     Setting("autostart", "Start when Mac logs in", "bool", "mc", help="Needs `mc agent install`."),
     Setting("keep_alive", "Restart automatically after a crash", "bool", "mc", help="Needs `mc agent install`."),
+    Setting("idle_stop", "Stop when nobody has been on for (min, 0=never)", "int", "mc", min=0, max=1440,
+            help="Saves the Mac's battery: an empty server is stopped (players are warned for a minute first). Needs `mc agent install`."),
     Setting("autobackup", "Back up on every stop", "bool", "mc"),
     Setting("backup_keep", "Backups to keep", "int", "mc", min=1, max=500),
     Setting("backup_keep_days", "Also delete backups older than (days)", "int", "mc", min=0, max=3650,
@@ -201,11 +205,11 @@ def apply(server, key, raw):
                 remote.get(v)                       # dies with the list of known remotes if there's no such name
         server.update(**{s.key: (v == "true") if s.kind == "bool" else int(v) if s.kind == "int" else v})
         ok(f"{server.name}: {s.label} = {v}")
-        if s.key in ("autostart", "keep_alive") and v == "true":
+        if s.key in ("autostart", "keep_alive") and v == "true" or s.key == "idle_stop" and int(v) > 0:
             from . import agent  # local import avoids a cycle at module load
             if not agent.agent_installed():
                 warn("This runs from the background agent, which isn't installed. Turn it on with: mc agent install")
-        return "restart" if s.key in ("ram_gb", "gc") and server.up() else "saved"
+        return "restart" if s.key in ("ram_gb", "gc", "compact_headers") and server.up() else "saved"
 
     if s in GAMERULES:
         server.require_up()

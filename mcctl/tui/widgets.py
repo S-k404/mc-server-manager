@@ -55,6 +55,10 @@ class CopyTable(DataTable):
 
     BINDINGS = [Binding("c", "copy_row", "Copy row", show=False)]
 
+    def add_row(self, *cells, **kwargs):
+        """Plain strings are shown as plain text: a DataTable would read 'Sodium [Fabric]' as markup."""
+        return super().add_row(*[Text(c) if isinstance(c, str) else c for c in cells], **kwargs)
+
     def action_copy_row(self):
         if self.row_count == 0 or self.cursor_type == "none":
             return

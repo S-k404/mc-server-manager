@@ -39,6 +39,9 @@ def _varint(n):
             return bytes(out)
 
 
+MAX_PACKET = 1 << 20          # a status reply is a few KB; a server that claims more is not answering our question
+
+
 def _read_varint(sock):
     n = shift = 0
     while True:
@@ -79,20 +82,24 @@ def status_ping_once(host, port, timeout=2.0):
         t1 = time.perf_counter()
         sock.sendall(_packet(0x00))
         length = _read_varint(sock)
+        if not 2 <= length <= MAX_PACKET:
+            raise ConnectionError("unexpected reply")
         body = _read_exact(sock, length)
         status = (time.perf_counter() - t1) * 1000
         if body[:1] != b"\x00":
             raise ConnectionError("unexpected reply")
         # skip the packet id and the string length varint, then the JSON
         i = 1
-        while body[i] & 0x80:
+        while i < len(body) and body[i] & 0x80:
             i += 1
+        if i + 1 >= len(body):
+            raise ConnectionError("status reply was cut short")
         info = json.loads(body[i + 1:].decode("utf-8", "replace"))
         token = struct.pack(">q", int(time.time() * 1000))
         t2 = time.perf_counter()
         sock.sendall(_packet(0x01, token))
         length = _read_varint(sock)
-        if _read_exact(sock, length)[1:] != token:
+        if not 1 <= length <= MAX_PACKET or _read_exact(sock, length)[1:] != token:
             raise ConnectionError("pong didn't match")
         ping = (time.perf_counter() - t2) * 1000
     return {"connect": connect, "status": status, "ping": ping, "info": info}
@@ -346,7 +353,8 @@ def format_report(r):
     if "internet" in r:
         i = r["internet"]
         lines += ["", "This Mac's internet connection (Apple networkQuality)",
-                  f"  download {i['down']:.0f} Mbit/s | upload {i['up']:.0f} Mbit/s | idle latency {i['idle_rtt']:.0f} ms"
+                  f"  download {i['down']:.0f} Mbit/s | upload {i['up']:.0f} Mbit/s | idle latency "
+                  + (f"{i['idle_rtt']:.0f} ms" if isinstance(i.get("idle_rtt"), (int, float)) else "unknown")
                   + (f" | responsiveness {i['responsiveness']:.0f} RPM" if i.get("responsiveness") else ""),
                   f"  measured over {i['interface']}" + (" (your Mac-wide VPN: this is the VPN's speed, not your plain connection)"
                                                            if i["via_vpn"] else ""),

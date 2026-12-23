@@ -256,7 +256,7 @@ def test_every_operation_takes_the_lock(make_server, holders, quick, tmp_path, m
 
 
 def test_starting_holds_the_lock_to_launch_but_not_while_waiting_for_the_server(make_server, monkeypatch):
-    s = make_server()
+    s = make_server(port=29999)
     seen = {}
     state = {"up": False}
     monkeypatch.setattr(core.Server, "up", lambda self, sessions=None: state["up"])

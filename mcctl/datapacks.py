@@ -11,9 +11,9 @@ import urllib.parse
 import zipfile
 from pathlib import Path
 
-from . import mods
+from . import mods, platform
 from .atomic import write_json_atomic
-from .core import die, download, ok, warn
+from .core import die, download, ok, safe_filename, warn
 
 LOCK = "datapacks.lock.json"
 
@@ -61,9 +61,9 @@ def add(s, src):
         die(f"{src.name} is already in '{s.name}' (mc never overwrites; remove it first).")
     dest_dir.mkdir(exist_ok=True)
     if src.is_dir():
-        shutil.copytree(src, dest)
+        platform.clone_tree(src, dest)
     else:
-        shutil.copy2(src, dest)
+        platform.clone_file(src, dest)
     ok(f"Added datapack {src.name} to '{s.name}'.")
     if s.accepting():
         s.run("reload")
@@ -75,6 +75,8 @@ def add(s, src):
 
 def remove(s, name):
     """Move a datapack out of the world into backups/ (never deleted)."""
+    if name in ("", ".", "..") or Path(name).name != name or "\\" in name:
+        die(f"'{name}' is not a datapack name. See: mc datapack")      # `..` would have moved the whole world
     target = packs_dir(s) / name
     if not target.exists() or target.parent != packs_dir(s):
         die(f"No datapack named {name} in '{s.name}'. See: mc datapack")
@@ -149,7 +151,7 @@ def install(s, names):
             warn(f"{p['title']} has no build for Minecraft {s.version} yet.")
             continue
         f = mods.primary_file(v)
-        target = dest_dir / f["filename"]
+        target = dest_dir / safe_filename(f["filename"], "datapack file name")
         if target.exists():
             warn(f"{f['filename']} is already in the world; remove it first if you want the Modrinth copy.")
             continue
@@ -179,7 +181,7 @@ def update(s):
         if f["hashes"]["sha1"] == old_sha or old_sha not in by_sha:
             continue
         pid, e = by_sha[old_sha]
-        target = packs_dir(s) / f["filename"]
+        target = packs_dir(s) / safe_filename(f["filename"], "datapack file name")
         download(f["url"], target, f["hashes"]["sha1"])
         if e["filename"] != f["filename"]:
             remove(s, e["filename"])              # the old file goes to backups/, never deleted

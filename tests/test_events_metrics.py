@@ -50,7 +50,7 @@ def test_joins_and_leaves_are_logged_even_without_notifications(make_server, mon
 
 def fake_sampler(cpu, ram):
     return NS(system=lambda: NS(cpu_percent=cpu, ram_percent=ram, net_down_kbs=5.0),
-              server=lambda s: NS(cpu_percent=cpu / 2, ram_gb=2.5, mspt=3.0, players=["a", "b"]))
+              server=lambda s, **kw: NS(cpu_percent=cpu / 2, ram_gb=2.5, mspt=3.0, players=["a", "b"]))
 
 
 def test_metrics_series_buckets_and_carries_gaps(make_server):

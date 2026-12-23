@@ -221,6 +221,18 @@ def doctor(servers, auth=False):
             exposed = [b.get("HostIp") for b in (ports.get(f"{rcon}/tcp") or [])]
             add(f"Server '{s.name}'", exposed == ["127.0.0.1"], "RCON only reachable from this machine",
                 f"RCON is published on {exposed}", f"restart it: mc -s {s.name} restart")
+    from . import agent                         # imported here: the agent imports this module's neighbours
+    hours = agent.hold_hours()
+    if hours is not None:
+        add("Agent", hours < agent.HOLD_WARN_HOURS, f"development hold is on ({hours:.1f} h)",
+            f"the development hold has been on for {hours:.0f} h, so the agent runs old code", "mc agent reload   (then: mc agent hold off)")
+    if not platform.IS_MAC and agent.UNIT.exists():
+        try:
+            current = "KillMode=process" in agent.UNIT.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            current = True
+        add("Agent", current, "agent unit keeps servers running when it restarts",
+            "the agent's systemd unit is from an older mc: restarting the agent also stops the running servers", "mc agent install")
     if vpn.enabled():
         st = vpn.status()
         good = st.get("vpn_health") == "healthy" and st.get("containers", {}).get(vpn.VPN) == "running"

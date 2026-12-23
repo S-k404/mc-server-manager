@@ -103,14 +103,19 @@ def test_provision_extracts_windows_zip_runtime(tmp_path, monkeypatch):
         z.writestr("jdk-21-jre/release", 'JAVA_VERSION="21.0.5"\n')
     zip_bytes = buf.getvalue()
 
-    def fake_download(_url, dest):
+    checked = []
+
+    def fake_download(_url, dest, sha256_expected=None):
+        checked.append(sha256_expected)
         with open(dest, "wb") as f:
             f.write(zip_bytes)
         return dest
 
+    monkeypatch.setattr(provision, "adoptium_jre", lambda *a: ("https://example.invalid/jre.zip", "ab" * 32))
     monkeypatch.setattr(provision, "download", fake_download)
     java = provision.ensure_java(21)
     assert java == runtime / "jdk-21-jre" / "bin" / "java.exe"
+    assert checked == ["ab" * 32]                                          # the zip is verified like the tar.gz is
 
 
 def test_winrunner_lifecycle_and_server_dispatch(make_server, monkeypatch):
@@ -741,3 +746,50 @@ def test_a_user_without_administrator_rights_can_register_the_agent_task(tmp_pat
         for p in processes_from(app):
             p.kill()
         subprocess.run(["net", "user", user, "/delete"], capture_output=True)
+
+
+# ---------- what the newer features must not assume ----------
+# Windows has no fcntl, no pwd/termios and no SIGALRM. Every module (menubar.py included: starting a server imports it) has to load
+# without them.
+IMPORT_EVERYTHING = """
+import importlib, pkgutil, sys
+import http.client, pathlib, plistlib, shutil, ssl, subprocess, tarfile, tempfile, urllib.request, zipfile
+import psutil, rich, textual, typer
+for name in ("fcntl", "pwd", "termios", "grp", "resource"):
+    sys.modules[name] = None                        # importing it now fails, as it does on Windows
+import mcctl
+for module in pkgutil.walk_packages(mcctl.__path__, "mcctl."):
+    if module.name not in ("mcctl.__main__", "mcctl.menubar_mac"):
+        importlib.import_module(module.name)
+"""
+
+
+def test_every_module_imports_without_the_posix_only_modules():
+    done = subprocess.run([sys.executable, "-c", IMPORT_EVERYTHING], cwd=REPO, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-3000:]
+
+
+def test_the_agent_loop_needs_no_alarm_signal_and_marks_a_reload_for_the_launcher(tmp_path, monkeypatch):
+    """mc_agent.py starts the agent again only when the state file says it left to reload."""
+    monkeypatch.setattr(agent, "ROOT", tmp_path)
+    monkeypatch.setattr(agent, "STATE_FILE", tmp_path / "state.json")
+    monkeypatch.setattr(agent, "LOG_FILE", tmp_path / "agent.log")
+    monkeypatch.delattr(agent.signal, "SIGALRM", raising=False)
+    monkeypatch.delattr(agent.signal, "alarm", raising=False)
+    monkeypatch.setattr(agent.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(agent, "tick", lambda state, first=False: state)
+    stamps = iter([1, 2])
+    monkeypatch.setattr(agent, "code_stamp", lambda: next(stamps))
+    with pytest.raises(SystemExit) as left:
+        agent.run_forever()
+    assert left.value.code == 0
+    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["reloaded"] is True
+
+
+def test_mc_agent_reload_restarts_the_scheduled_task(monkeypatch):
+    monkeypatch.setattr(agent.platform, "IS_MAC", False)
+    monkeypatch.setattr(agent.platform, "IS_WIN", True)
+    calls = []
+    monkeypatch.setattr(agent, "_schtasks", lambda *args: calls.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
+    agent.reload()
+    assert [args[0] for args in calls] == ["/Query", "/End", "/Run"]

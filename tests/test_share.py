@@ -118,7 +118,7 @@ def test_a_docker_server_is_not_given_a_server_ip(make_server):
 
 
 def test_starting_a_server_applies_the_mode_before_launching(make_server, monkeypatch):
-    s = make_server()
+    s = make_server(port=29999)
     mode("hidden")
     seen = []
 

@@ -5,6 +5,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -35,17 +36,28 @@ def installed_javas():
     return found
 
 
+def adoptium_jre(major, os_name, arch):
+    """(download link, sha256) of the newest Java `major` JRE. Adoptium's listing names the file and its checksum together, so
+    the download can be verified like every other one."""
+    query = urllib.parse.urlencode({"architecture": arch, "image_type": "jre", "os": os_name, "vendor": "eclipse"})
+    for asset in http(f"https://api.adoptium.net/v3/assets/latest/{major}/hotspot?{query}") or []:
+        pkg = (asset.get("binary") or {}).get("package") or {}
+        if str(pkg.get("link", "")).startswith("https://") and pkg.get("checksum"):
+            return pkg["link"], pkg["checksum"]
+    die(f"Adoptium lists no Java {major} runtime for {os_name}/{arch}.")
+
+
 def ensure_java(major):
     java = installed_javas().get(major)
     if java:
         return java
     os_name, arch = platform.java_target()
-    url = f"https://api.adoptium.net/v3/binary/latest/{major}/ga/{os_name}/{arch}/jre/hotspot/normal/eclipse"
+    url, sha256 = adoptium_jre(major, os_name, arch)
     info(f"  downloading Java {major} runtime...")
     RUNTIME.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         ext = "zip" if os_name == "windows" else "tar.gz"
-        archive = download(url, f"{tmp}/jre.{ext}")
+        archive = download(url, f"{tmp}/jre.{ext}", sha256_expected=sha256)
         if os_name == "windows":
             with zipfile.ZipFile(archive) as z:
                 z.extractall(RUNTIME)
@@ -237,8 +249,10 @@ def loader_note(loader, version):
 # ---------- installing ----------
 def _maven_installer(url, dest):
     """Download an installer jar and check it against the .sha1 its maven repository publishes next to it."""
-    expected = http_text(url + ".sha1").split()[0]
-    return download(url, dest, expected)
+    published = http_text(url + ".sha1").split()
+    if not published:
+        die(f"{url.rsplit('/', 1)[-1]} has no published checksum; nothing installed.")
+    return download(url, dest, published[0])
 
 
 def _run_installer(java, argv, cwd, what):

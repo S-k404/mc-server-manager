@@ -457,6 +457,8 @@ def test_dashboard_mods_tab_explains_the_selected_mod(make_server, monkeypatch):
     s.mods_dir.mkdir(exist_ok=True)
     (s.dir / "mods.lock.json").write_text(json.dumps({"schema": 1, "mods": {}, "manual": []}))
     monkeypatch.setattr(modnotes, "explain", lambda srv, name: [f"Notes on {name}", "  Open UDP port 24454"])
+    monkeypatch.setattr(llm, "enabled", lambda: True)
+    monkeypatch.setattr(llm, "ready", lambda: True)
 
     async def go():
         app = tui.Dashboard(target=s.name)

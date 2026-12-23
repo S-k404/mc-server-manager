@@ -30,10 +30,12 @@ class Instance:
     rcon_port: int | None = None
     ram_gb: int = 4
     gc: str = "g1"                    # garbage collector: g1 (tuned, default) | zgc (near-zero pauses, more memory)
+    compact_headers: bool = True      # Java 25+ with g1: smaller object headers (less heap); ignored on older Java and with zgc
     runtime: str = "native"           # where it runs: native (tmux + local Java) | docker (container, same folder)
     desired: str = "stopped"          # what the user asked for: running | stopped
     autostart: bool = False           # start when the Mac logs in (agent)
     keep_alive: bool = False          # restart after a crash (agent)
+    idle_stop: int = 0                # stop the server after this many minutes with nobody on (agent; 0 = never)
     autobackup: bool = False          # back up on every stop
     backup_keep: int = 10
     backup_keep_days: int = 0         # also drop backups older than this many days (0 = off; the newest is always kept)
@@ -61,6 +63,8 @@ class Instance:
             raise ConfigError(f"desired must be running or stopped, not {self.desired!r}")
         if self.backup_keep < 1:
             raise ConfigError("backup_keep must be at least 1")
+        if self.idle_stop < 0:
+            raise ConfigError("idle_stop can't be negative")
         if self.backup_keep_days < 0 or self.backup_max_gb < 0:
             raise ConfigError("backup_keep_days and backup_max_gb can't be negative")
         return self
@@ -99,6 +103,11 @@ def load(path):
         raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except ValueError as e:
         raise ConfigError(f"{path} is not valid JSON: {e}") from e
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} must hold a JSON object, not {type(raw).__name__}")
+    version = raw.get("schema", 1)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ConfigError(f"{path}: schema must be a whole number from 1 (found {version!r})")
     raw, changed = migrate(raw)
     known = {k: v for k, v in raw.items() if k in KNOWN}
     extra = {k: v for k, v in raw.items() if k not in KNOWN}

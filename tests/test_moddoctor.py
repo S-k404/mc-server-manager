@@ -649,3 +649,87 @@ def test_voice_chat_cannot_work_in_a_docker_server_and_follows_the_route_through
     assert any("straight to this Mac" in m and "not through the internet address" in m for m in notes)
     monkeypatch.setattr(moddoctor.vpn, "forward_server", lambda: "somebody-else")
     assert not any("internet address" in f.message for f in voice(moddoctor.check(n)))
+
+
+def test_loader_version_mismatch_is_caught_in_check_and_diagnose(make_server):
+    s = make_server(loader_version="0.19.5")
+    put(s, "zfastnoise.jar", fabric_jar("zfastnoise", "1.1.3", depends={"fabricloader": ">=0.20.1", "minecraft": "~26.3"}))
+    [f] = moddoctor.check(s)
+    assert f.kind == "loader_version" and f.mod == "zfastnoise.jar" and "0.19.5" in f.message and ">=0.20.1" in f.message
+    multi = jar({
+        "fabric.mod.json": json.dumps({"id": "demo_multi", "version": "1.6.0", "depends": {"minecraft": ["~1.20.1", "~26.3"], "rimulib": "^1.3.0"}}),
+        "META-INF/jars/mc26.jar": fabric_jar("demo", "1.6.0+26.3", depends={"minecraft": "~26.3", "rimulib": "^1.3.0"}),
+    })
+    put(s, "demo.jar", multi)
+    write_log(s, (
+        "Incompatible mods found!\n"
+        "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!\n"
+        "More details:\n"
+        "\t - Mod 'Fast Noise' (zfastnoise) 1.1.3+26.3 requires version 0.20.1 or later of mod 'Fabric Loader' (fabricloader), but only the wrong version is present: 0.19.5!\n"
+        "\t - Mod 'Demo' (demo_multi) 1.6.0 requires version 1.20.1 of 'Minecraft' (minecraft), but only the wrong version is present: 26.3!\n"
+    ))
+    diag = moddoctor.diagnose(s)
+    assert any(d.kind == "loader_version" and d.mod == "zfastnoise.jar" for d in diag)
+    assert not any(d.kind == "game" and d.mod == "demo.jar" for d in diag)
+
+
+def test_active_nested_jar_needs_are_checked_while_inactive_versions_are_ignored(make_server):
+    s = make_server(loader_version="0.19.5")
+    multi = jar({
+        "fabric.mod.json": json.dumps({
+            "id": "multi", "version": "1.0",
+            "depends": {"minecraft": ["~1.20.1", "~26.3"]},
+            "jars": [{"file": "META-INF/jars/m26.jar"}, {"file": "META-INF/jars/m20.jar"}],
+        }),
+        "META-INF/jars/m26.jar": fabric_jar("m26", depends={"minecraft": "~26.3", "extra-lib": "*"}),
+        "META-INF/jars/m20.jar": fabric_jar("m20", depends={"minecraft": "~1.20.1", "old-only-lib": "*"}),
+    })
+    put(s, "multi.jar", multi)
+    assert kinds(moddoctor.check(s)) == [("missing", "multi.jar", "extra-lib")]
+
+
+def test_crash_report_stack_trace_points_at_culprit_jar(make_server):
+    s = make_server()
+    put(s, "rimulib.jar", jar({
+        "fabric.mod.json": json.dumps({"id": "rimulib", "version": "1.3.0"}),
+        "cyou/rimuru/rimulib/terrain/Carving.class": "x",
+    }))
+    crashes = s.dir / "crash-reports"
+    crashes.mkdir()
+    (crashes / "crash-1.txt").write_text(
+        "---- Minecraft Crash Report ----\n"
+        "Description: Exception in server tick loop\n\n"
+        "java.lang.NullPointerException: Cannot invoke sky\n"
+        "\tat knot//cyou.rimuru.rimulib.terrain.Carving.settle(Carving.java:1492)\n"
+        "\tat knot//net.minecraft.server.MinecraftServer.tickServer(MinecraftServer.java:1004)\n"
+    )
+    write_log(s, "This crash report has been saved to: ./crash-reports/crash-1.txt\n")
+    [f] = moddoctor.diagnose(s)
+    assert f.kind == "crash" and f.mod == "rimulib.jar"
+    assert any("mods disable rimulib.jar" in step for step in f.steps)
+    assert any("mods rollback" in step for step in f.steps)
+
+
+def test_fix_takes_snapshot_before_modifying_mods(make_server, monkeypatch):
+    s = make_server()
+    put(s, "client.jar", fabric_jar("clientmod", environment="client"))
+    fake_modrinth(monkeypatch, {})
+    moddoctor.fix(s)
+    assert not (s.mods_dir / "client.jar").exists()
+    assert mods.snapshots(s)
+    mods.rollback(s)
+    assert (s.mods_dir / "client.jar").exists()
+
+
+def test_start_preflight_blocks_broken_mods_and_agent_pauses_crash_loop(make_server, monkeypatch):
+    from mcctl import agent, servers
+    s = make_server(keep_alive=True)
+    put(s, "needy.jar", fabric_jar("needy", depends={"missing-lib": "*"}))
+    with pytest.raises(core.Fail, match="Blocked starting"):
+        servers.start(s)
+    monkeypatch.setattr(core.Server, "state", lambda self, sessions=None: "crashed")
+    monkeypatch.setattr(core.Server, "started_at", lambda self: 100.0)
+    monkeypatch.setattr(servers, "start", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not crash-loop")))
+    st = {}
+    agent.reconcile(s, st, False, 200.0)
+    assert st.get("gave_up") is True
