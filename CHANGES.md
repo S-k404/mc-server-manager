@@ -11,7 +11,7 @@ Record of progress bars, spinners, and interactive indicators added across long-
 
 ---
 
-## 2026-12-24: 3.0.1, safer when Docker or RCON doesn't answer
+## 2026-12-24: 3.1.1, safer when Docker or RCON doesn't answer
 
 - **Docker saying nothing is no longer read as "stopped".** `mc stop` and `mc kill`, backups and world changes refuse, or say
   that they can't tell, and the agent leaves the server alone until Docker replies. More of Docker's (and Podman's) wordings
