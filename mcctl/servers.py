@@ -49,8 +49,8 @@ def start(s, wait=True, force_mods=False):
             die(f"Port {s.port} belongs to another server. Change it: mc -s {s.name} set server-port <n>")
         if port_open("127.0.0.1", s.port, 0.5):
             die(f"port {s.port} is in use by another program (mcserve?)")
-        rcon_port = s.inst.rcon_port or int(s.prop("rcon.port", "0") or 0)
-        if rcon_port and port_open("127.0.0.1", rcon_port, 0.5):    # checked before ensure_rcon touches server.properties
+        rcon_port = s.rcon_port_for(others)                         # the one ensure_rcon will set, which may be a new one
+        if port_open("127.0.0.1", rcon_port, 0.5):                  # checked before ensure_rcon touches server.properties
             die(f"port {rcon_port} is in use by another program (mcserve?)")
         s.ensure_rcon(others)
         try:
@@ -127,7 +127,10 @@ def stop(s, backup=None, wait=True, force=False):
     s.refuse_if_mcserve()
     with s.op_lock("stopping"):
         s.refuse_if_mcserve()
+        if not s.up():
+            s.refuse_if_docker_is_silent()              # "not running" would be a guess; asked before anything is written
         s.update(desired="stopped")
+        _drop_pending_restart(s)
         if not s.up():
             return ok(f"'{s.name}' is not running.")
         inst = s.inst
@@ -145,7 +148,7 @@ def stop(s, backup=None, wait=True, force=False):
             return ok(f"'{s.name}' is stopping.")
         progress(f"Stopping '{s.name}' (saving world)")
         for waited in range(STOP_GRACE):
-            if not s.up():
+            if not s.up() and not _docker_silent(s):    # Docker saying nothing is not the server being gone
                 progress("\n")
                 events.add(s.name, "stop", "stopped")
                 return ok(f"'{s.name}' stopped.")
@@ -157,11 +160,25 @@ def stop(s, backup=None, wait=True, force=False):
             progress(".")
             time.sleep(1)
         progress("\n")
+        if _docker_silent(s):
+            die(f"'{s.name}' was told to stop, but Docker isn't answering, so mc can't tell whether it did. "
+                "Check again when Docker Desktop responds.")
         span = f"{STOP_GRACE // 60} minutes" if STOP_GRACE % 60 == 0 else f"{STOP_GRACE} seconds"
         if not force:
             die(f"'{s.name}' did not stop within {span}. Force it with: mc -s {s.name} stop --force   (or: mc -s {s.name} kill)")
         warn(f"'{s.name}' did not stop within {span}; forcing it.")
         kill(s)
+
+
+def _docker_silent(s):
+    """True when the server runs in Docker and Docker didn't say how it is: "not up" is then only a guess."""
+    return bool(s.docker) and dk.unanswered(s.container)
+
+
+def _drop_pending_restart(s):
+    """A `restart --in ...` counting down must not bring a server back after somebody stopped it."""
+    from . import countdown                          # imports this module
+    countdown.drop(s, "restart")
 
 
 def restart(s):
@@ -172,7 +189,10 @@ def restart(s):
 def kill(s):
     """Force-stop a hung server (unsaved progress since the last autosave is lost)."""
     s.refuse_if_mcserve()
+    if not s.up():
+        s.refuse_if_docker_is_silent()
     s.update(desired="stopped")
+    _drop_pending_restart(s)
     if not s.up():
         return ok(f"'{s.name}' is not running.")
     if s.docker:

@@ -234,6 +234,8 @@ def reconcile(s, st, first, now):
     inst = s.inst
     if s.docker and not dk.available():
         return  # Docker is down or restarting: we can't tell what state the server is in, so change nothing
+    if s.docker and dk.unanswered(s.container):
+        return  # Docker is there, but said nothing about this server
     state = s.state()
 
     # 1. autostart at login
@@ -287,6 +289,8 @@ def reconcile(s, st, first, now):
                     st["gave_up"] = True
                     notify(f"'{s.name}' keeps crashing", f"Not restarting again. See: mc -s {s.name} crash")
                     log_change("paused crash restarts", f"exceeded maximum crashes ({MAX_CRASHES}) within {CRASH_WINDOW // 60} minutes", s.name)
+                return
+            if s.inst.desired != "running":      # checking and repairing the mods takes a while: `mc stop` since then wins
                 return
             log(f"{s.name}: keep-alive restart (crash {len(crashes)})")
             log_change("restarted server", f"server crashed (crash #{len(crashes)}) and keep_alive is enabled", s.name)

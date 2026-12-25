@@ -22,6 +22,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
   still reads, and changing one setting leaves every other line byte for byte as it was, line endings included.
 - **Windows, without administrator rights.** `mc agent install` no longer fails with "Access is denied" for a user who is not an
   administrator: the task then starts the agent when that user logs on, instead of when any user does.
+- **Docker or RCON not answering.** A silent Docker is no longer read as "stopped": `mc stop`, `mc kill`, backups and world changes
+  refuse, and the agent leaves the server alone until Docker replies.
+- **Countdowns and crash restarts.** Stopping a server drops its pending restart, and neither a countdown nor the agent starts a server
+  that was stopped meanwhile.
+- **`mc world compact`** only moves chunks; a region file that does not add up is left as it was and named in a warning. The
+  `--upgrade` step now stops the server when the conversion is done and allows up to 6 hours.
+- **Worlds run by mcserve** are reached over RCON only, and are not backed up unless saving can be paused.
 
 ## [3.1.0] - 2026-12-06
 

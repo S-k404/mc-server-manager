@@ -6,8 +6,28 @@
  > ^ <
 ```
 
-Written: 2026-10-11, updated: 2026-12-23.
+Written: 2026-10-11, updated: 2026-12-24.
 Record of progress bars, spinners, and interactive indicators added across long-running CLI commands.
+
+---
+
+## 2026-12-24: 3.0.1, safer when Docker or RCON doesn't answer
+
+- **Docker saying nothing is no longer read as "stopped".** `mc stop` and `mc kill`, backups and world changes refuse, or say
+  that they can't tell, and the agent leaves the server alone until Docker replies. More of Docker's (and Podman's) wordings
+  for "no such container" are recognised.
+- **Countdowns.** Stopping a server drops its pending restart. A restart countdown no longer starts a server that stopped
+  meanwhile, and one for a Docker world isn't dropped because Docker is silent.
+- **Agent.** A server stopped while the agent was checking its mods after a crash stays stopped.
+- **`mc world compact`** only moves chunks. A region file that doesn't add up is left exactly as it was and named in a warning,
+  writes are complete before they replace the original, the pre-compact backup must verify first, and the server is checked
+  again inside the lock. The upgrade step stops the converted server cleanly and has up to 6 hours instead of 10 minutes.
+- **Worlds run by mcserve** are reached over RCON only: no backup unless saving can be paused, and `mc console` points to the
+  portal. A marker left from before a reboot, whose process number was reused, counts as stale.
+- **Settings.** `mc set` shows "-" for game rules it can't read, and says so when a change is saved but not applied live.
+- The dashboard reads each mod jar once until it changes, instead of every 10 seconds.
+
+After updating, run `mc agent reload` so the background agent uses the new code. Tests: 1,583 passed, 5 skipped.
 
 ---
 

@@ -39,6 +39,11 @@ def make_backup(s, label="world"):
         s.backups_dir.mkdir(parents=True, exist_ok=True)
         require_disk(s.backups_dir, need_gb(world_bytes(s)), f"back up '{s.name}'")
         running = s.accepting()
+        if not running:
+            s.refuse_if_docker_is_silent()      # "not running" would be a guess: a live world copied without save-off is no backup
+        if s.mcserve_run() is not None and not (running and s.run("list")):
+            die(f"'{s.name}' runs under mcserve and RCON doesn't answer, so world saving can't be paused for a safe copy. "
+                "Stop it in the mcserve portal first, or back it up from there.")
         name = s.backups_dir / f"{label}-{datetime.now():%Y%m%d-%H%M%S}.zip"
         part = name.with_name(name.name + ".part")      # a backup is only a backup once it is complete: the name appears on success
         try:

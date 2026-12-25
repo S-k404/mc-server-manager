@@ -568,3 +568,15 @@ def test_lock_files_are_hidden_from_the_file_browser_and_left_out_of_clones(make
     # the copy makes its own settings lock when it saves its settings, but the source's contents never travelled
     copied = copy.dir / ".mc-config.lock"
     assert not copied.exists() or "marker" not in copied.read_text()
+
+
+def test_the_agent_does_not_restart_a_server_stopped_while_it_was_checking_the_crash(make_server, monkeypatch):
+    from mcctl import agent, moddoctor, servers
+    s = make_server(keep_alive=True, desired="running")
+    monkeypatch.setattr(core.Server, "state", lambda self, sessions=None: "crashed")
+    monkeypatch.setattr(core.Server, "started_at", lambda self: 100.0)
+    monkeypatch.setattr(moddoctor, "check", lambda server: server.update(desired="stopped") and [])   # `mc stop`, just then
+    started = []
+    monkeypatch.setattr(servers, "start", lambda *a, **k: started.append(a))
+    agent.reconcile(s, {}, False, 200.0)
+    assert started == [] and s.inst.desired == "stopped"

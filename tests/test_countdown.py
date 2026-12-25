@@ -105,3 +105,34 @@ def test_junk_in_the_plan_file_is_not_a_countdown(make_server, junk):
     assert countdown.pending(s) is None
     countdown.schedule(s, "restart", 60, spawn=False)                                  # and does not stop a real one from being made
 
+
+
+@pytest.mark.parametrize("how", ["stop", "kill"])
+def test_stopping_a_server_drops_a_pending_restart_so_it_stays_stopped(make_server, how):
+    from mcctl import servers
+    s = make_server()
+    plan = countdown.schedule(s, "restart", 600, spawn=False)
+    getattr(servers, how)(s)
+    assert countdown.pending(s) is None and countdown.run(s, plan["id"], do=lambda srv: None) == "cancelled"
+
+
+def test_stopping_now_keeps_a_scheduled_stop(make_server):
+    from mcctl import servers
+    s = make_server()
+    plan = countdown.schedule(s, "stop", 600, spawn=False)
+    servers.stop(s)                                          # as `mc restart` does before it starts the server again
+    assert countdown.pending(s)["id"] == plan["id"]
+
+
+def test_a_restart_countdown_does_not_start_a_server_that_stopped_meanwhile(make_server, monkeypatch):
+    from mcctl import core, servers
+    s = make_server()
+    up = [True]
+    monkeypatch.setattr(core.Server, "up", lambda self, sessions=None: up[0])
+    monkeypatch.setattr(countdown, "announce", lambda *a: None)
+    restarted = []
+    monkeypatch.setattr(servers, "restart", lambda srv: restarted.append(srv.name))
+    plan = countdown.schedule(s, "restart", 60, spawn=False, now=1000.0)
+    up[0] = False                                            # someone typed /stop in the game
+    clock, sleep, _ = clockwork()
+    assert countdown.run(s, plan["id"], sleep=sleep, clock=clock) == "cancelled" and restarted == []

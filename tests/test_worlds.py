@@ -445,3 +445,183 @@ def test_cli_world_compact_and_optimize(make_server):
     r3 = CliRunner().invoke(app, ["-s", "srv_cli", "compact"])
     assert r3.exit_code == 0
     assert "already fully compacted" in r3.output
+
+
+def one_chunk_region(path, chunk, dead=2):
+    """A region file holding `chunk` (length + type + body) at sector 2, followed by `dead` unused sectors."""
+    locs = bytearray(4096)
+    locs[0:4] = bytes([0, 0, 2, 1])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(locs) + bytes(4096) + chunk.ljust(4096, b"\x00") + bytes(dead * 4096))
+    return path
+
+
+@pytest.mark.parametrize("chunk", [
+    struct.pack(">IB", 9, 4) + b"lz4chunk",            # region-file-compression=lz4
+    struct.pack(">IB", 9, 127) + b"customco",          # a custom algorithm
+    struct.pack(">IB", 1, 0x82),                       # an oversized chunk: its data is in c.x.z.mcc
+], ids=["lz4", "custom", "external-mcc"])
+def test_compaction_keeps_chunks_it_cannot_read(tmp_path, chunk):
+    mca = one_chunk_region(tmp_path / "r.0.0.mca", chunk)
+    orig, new, count = worlds.compact_region_file(mca)
+    assert (new, count) == (3 * 4096, 1) and mca.stat().st_size == 3 * 4096
+    data = mca.read_bytes()
+    assert data[0:4] == bytes([0, 0, 2, 1]) and data[8192:8192 + len(chunk)] == chunk
+
+
+@pytest.mark.parametrize("entry", [
+    bytes([0, 0, 1, 1]),            # points into the header
+    bytes([0, 0, 2, 0]),            # no sectors
+    bytes([0, 0, 90, 1]),           # past the end of the file
+], ids=["header", "empty", "outside"])
+def test_compaction_leaves_a_damaged_region_file_alone(tmp_path, entry):
+    mca = make_fragmented_mca(tmp_path / "r.0.0.mca")
+    data = bytearray(mca.read_bytes())
+    data[8:12] = entry                       # a third chunk whose header entry doesn't add up
+    mca.write_bytes(data)
+    orig, new, _ = worlds.compact_region_file(mca)
+    assert orig == new and mca.read_bytes() == bytes(data)
+
+
+def test_compaction_checks_again_inside_the_lock_that_the_server_is_stopped(make_server, monkeypatch):
+    s = make_server("srv_race")
+    make_world(s.dir / "world")
+    mca = make_fragmented_mca(s.dir / "world" / "region" / "r.0.0.mca")
+    answers = iter([False, True])                               # stopped when asked first, started by someone before the lock
+    monkeypatch.setattr(core.Server, "up", lambda self, sessions=None: next(answers, True))
+    with pytest.raises(Fail, match="Stop 'srv_race'"):
+        worlds.compact_world(s)
+    assert mca.stat().st_size == 7 * 4096
+
+
+def test_compaction_does_nothing_when_its_backup_does_not_verify(make_server, monkeypatch):
+    from mcctl import backups
+    s = make_server("srv_badbackup")
+    make_world(s.dir / "world")
+    mca = make_fragmented_mca(s.dir / "world" / "region" / "r.0.0.mca")
+    monkeypatch.setattr(backups, "status", lambda p: "corrupt")
+    with pytest.raises(Fail, match="nothing was changed"):
+        worlds.compact_world(s)
+    assert mca.stat().st_size == 7 * 4096
+
+
+class FakeJava:
+    """Stands in for subprocess.Popen: records what was typed and how the process was asked to end."""
+    def __init__(self, hang=None):
+        self.hang, self.typed, self.ended, self.returncode = hang, [], [], 0
+
+    def __call__(self, argv, **kwargs):
+        self.argv = argv
+        return self
+
+    def communicate(self, input=None, timeout=None):
+        self.typed.append(input)
+        if self.hang is not None:
+            error, self.hang = self.hang, None
+            raise error
+        return "", ""
+
+    def terminate(self):
+        self.ended.append("terminate")
+
+    def kill(self):
+        self.ended.append("kill")
+
+
+def test_a_force_upgrade_types_stop_so_the_server_does_not_run_on(make_server, monkeypatch):
+    import subprocess
+
+    from mcctl import provision
+    s = make_server("srv_upgrade")
+    java = FakeJava()
+    monkeypatch.setattr(provision, "ensure_java", lambda major: "java")
+    monkeypatch.setattr(subprocess, "Popen", java)
+    worlds.run_force_upgrade(s)
+    assert java.typed == ["stop\n"] and "--forceUpgrade" in java.argv and not java.ended
+
+
+@pytest.mark.parametrize("trouble, raised", [("timeout", Fail), ("ctrl-c", KeyboardInterrupt)])
+def test_an_interrupted_force_upgrade_asks_the_server_to_stop_before_killing_it(make_server, monkeypatch, trouble, raised):
+    import subprocess
+
+    from mcctl import provision
+    s = make_server("srv_slow")
+    java = FakeJava(hang=subprocess.TimeoutExpired("java", 1) if trouble == "timeout" else KeyboardInterrupt())
+    monkeypatch.setattr(provision, "ensure_java", lambda major: "java")
+    monkeypatch.setattr(subprocess, "Popen", java)
+    with pytest.raises(raised):
+        worlds.run_force_upgrade(s)
+    assert java.ended == ["terminate"]
+
+
+@pytest.mark.parametrize("backup", [True, False], ids=["backup", "no-backup"])
+def test_a_timed_out_force_upgrade_only_claims_a_backup_it_took(make_server, monkeypatch, backup):
+    import subprocess
+
+    from mcctl import provision
+    s = make_server("srv_claim")
+    make_world(s.dir / "world")
+    monkeypatch.setattr(core.Server, "up", lambda self, sessions=None: False)     # the fake Popen below would break tmux calls
+    monkeypatch.setattr(provision, "ensure_java", lambda major: "java")
+    monkeypatch.setattr(subprocess, "Popen", FakeJava(hang=subprocess.TimeoutExpired("java", 1)))
+    with pytest.raises(Fail) as e:
+        worlds.compact_world(s, upgrade=True, backup=backup)
+    assert ("pre-compact" in str(e.value)) is backup
+    assert ("No backup was taken" in str(e.value)) is not backup
+
+
+def test_compaction_names_the_damaged_file_it_skipped(make_server, monkeypatch):
+    said = []
+    monkeypatch.setattr(worlds, "warn", said.append)
+    s = make_server("srv_damaged")
+    make_world(s.dir / "world")
+    bad = make_fragmented_mca(s.dir / "world" / "DIM-1" / "region" / "r.0.0.mca")
+    data = bytearray(bad.read_bytes())
+    data[8:12] = bytes([0, 0, 90, 1])                                             # a chunk past the end of the file
+    bad.write_bytes(data)
+    short = s.dir / "world" / "region" / "r.0.0.mca"                              # make_world's: 100 bytes, no header
+    make_fragmented_mca(s.dir / "world" / "region" / "r.1.0.mca")                 # healthy
+    (s.dir / "world" / "region" / "r.2.0.mca").write_bytes(b"")                   # the game makes empty ones: nothing to say
+    worlds.compact_world(s, backup=False)
+    assert len(said) == 2 and bad.read_bytes() == bytes(data)
+    assert str(bad.relative_to(s.dir)) in said[0] and str(short.relative_to(s.dir)) in said[1]
+
+
+def test_compaction_never_cuts_a_file_whose_header_is_blank(tmp_path, monkeypatch):
+    said = []
+    monkeypatch.setattr(worlds, "warn", said.append)
+    mca = tmp_path / "r.0.0.mca"
+    data = bytes(8192) + b"chunk data".ljust(8192, b"\x00")
+    mca.write_bytes(data)
+    orig, new, count = worlds.compact_region_file(mca)
+    assert (orig, new, count) == (len(data), len(data), 0) and mca.read_bytes() == data
+    assert len(said) == 1 and "r.0.0.mca" in said[0]
+    # the game keeps a timestamp for a chunk it removed: such a file is healthy, and still shrinks
+    mca.write_bytes(bytes(4096) + bytes([0, 0, 0, 9]).ljust(4096, b"\x00") + bytes(8192))
+    assert worlds.compact_region_file(mca)[1] == 8192 and len(said) == 1
+
+
+def test_a_region_file_that_lists_no_chunks_is_left_alone_but_emptied_entities_shrink(tmp_path, monkeypatch):
+    said = []
+    monkeypatch.setattr(worlds, "warn", said.append)
+    data = bytes(4096) + b"\x65\x00\x00\x00" * 1024 + b"chunk data".ljust(8192, b"\x00")
+    for folder, size, warnings in (("region", len(data), 1), ("entities", 8192, 1), ("poi", 8192, 1)):
+        (tmp_path / folder).mkdir()
+        mca = tmp_path / folder / "r.0.0.mca"
+        mca.write_bytes(data)
+        worlds.compact_region_file(mca)
+        assert mca.stat().st_size == size and len(said) == warnings, folder
+
+
+def test_a_failed_write_is_said_and_the_file_kept(tmp_path, monkeypatch):
+    said = []
+    monkeypatch.setattr(worlds, "warn", said.append)
+    mca = make_fragmented_mca(tmp_path / "r.0.0.mca")
+    before = mca.read_bytes()
+
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(worlds, "write_atomic", full)
+    orig, new, _ = worlds.compact_region_file(mca)
+    assert orig == new and mca.read_bytes() == before
+    assert len(said) == 1 and "No space left" in said[0]

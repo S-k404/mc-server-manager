@@ -1,6 +1,7 @@
 """Docker runtime, VPN/tunnel stack, agent guard and cats. Docker itself is faked: these run offline."""
 import json
 import os
+import subprocess
 import time
 
 import pytest
@@ -516,3 +517,128 @@ def test_the_mtu_option_is_only_for_wireguard(monkeypatch):
 def test_the_openvpn_password_is_kept_out_of_the_logs():
     from mcctl import redact
     assert "pw123" not in redact.redact("OPENVPN_PASSWORD=pw123 failed")
+
+
+def test_a_hung_docker_is_not_taken_to_mean_the_server_is_stopped(make_server, monkeypatch):
+    from mcctl import container, servers
+    s = make_server(name="pytest-hung", runtime="docker")
+    monkeypatch.setattr(container, "docker_path", lambda: "/usr/local/bin/docker")
+    monkeypatch.setattr(container, "quiet", lambda *a, **k: None)          # every call times out
+    container.forget(s.container)
+    assert not s.up()                                                      # status screens still work
+    for act in (lambda: s.require_stopped("restore a backup"), lambda: servers.delete(s.name), lambda: servers.stop(s)):
+        with pytest.raises(Fail, match="Docker isn't answering"):
+            act()
+    assert s.dir.is_dir()
+    monkeypatch.setattr(container, "quiet", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "No such object"))
+    container.forget(s.container)
+    s.require_stopped("restore a backup")                                  # "no such container" is an answer
+    container.forget(s.container)
+
+
+@pytest.fixture
+def docker_says(monkeypatch):
+    """A machine with Docker where every `docker inspect` gets the reply the test sets: (code, stdout, stderr), or None for silence."""
+    monkeypatch.setattr(dk, "docker_path", lambda: "/usr/local/bin/docker")
+    monkeypatch.setattr(dk, "_cache", {})
+    monkeypatch.setattr(dk, "_silent", set())
+    reply = {"now": None}
+    monkeypatch.setattr(dk, "quiet", lambda *args, **kw: None if reply["now"] is None else subprocess.CompletedProcess(args, *reply["now"]))
+    return reply
+
+
+@pytest.mark.parametrize("code, out, err", [
+    (1, "[]\n", "Error response from daemon: Docker Desktop is manually paused. Unpause it through the Whale menu or Dashboard."),
+    (1, "[]\n", "Error response from daemon: request returned 500 Internal Server Error for API route and version"),
+    (1, "", "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"),
+    (0, "", ""),
+], ids=["paused", "api-500", "no-permission", "gibberish"])
+def test_an_inspect_that_failed_does_not_mean_there_is_no_container(make_server, docker_says, code, out, err):
+    s = make_server(name="pytest-err", runtime="docker")
+    docker_says["now"] = (code, out, err)
+    assert not s.up()                                                      # status screens still work
+    with pytest.raises(Fail, match="Docker isn't answering"):
+        s.require_stopped("restore a backup")
+
+
+@pytest.mark.parametrize("err", [
+    "error: no such object: minecraftvps-x",
+    "Error: No such container: minecraftvps-x",
+    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+    "failed to connect to the docker API at unix:///x.sock; check if the path is correct and if the daemon is running: dial unix",
+    "error during connect: This error may indicate that the docker daemon is not running.",
+    'error during connect: Get "http://x/json": open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.',
+    "Cannot connect to Podman. Please verify your connection to the Linux system using `podman system connection list`",
+], ids=["no-object", "no-container", "no-daemon", "no-daemon-new", "no-daemon-windows", "no-desktop-windows", "no-podman"])
+def test_no_such_container_or_no_daemon_is_an_answer(docker_says, err):
+    docker_says["now"] = (1, "[]\n", err)
+    assert dk.state("minecraftvps-x") == "missing" and not dk.unanswered("minecraftvps-x")
+
+
+def test_no_backup_of_a_docker_world_while_docker_is_silent(make_server, docker_says):
+    from mcctl import backups
+    s = make_server(name="pytest-quiet", runtime="docker")
+    s.world_dir.mkdir()
+    (s.world_dir / "level.dat").write_bytes(b"x")
+    with pytest.raises(Fail, match="Docker isn't answering"):              # it may be live, and nothing could pause its saving
+        backups.make_backup(s)
+    assert not list(s.backups_dir.glob("*"))
+    docker_says["now"] = (1, "[]\n", "Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?")
+    dk.forget(s.container)
+    assert backups.make_backup(s).exists()                                 # no daemon: nothing can be running it
+
+
+@pytest.mark.parametrize("how", ["stop", "kill"])
+def test_stop_and_kill_change_nothing_while_docker_is_silent(make_server, docker_says, how):
+    from mcctl import countdown
+    s = make_server(name=f"pytest-mute-{how}", runtime="docker", desired="running")
+    countdown.schedule(s, "restart", 600, spawn=False)
+    with pytest.raises(Fail, match="Nothing was changed"):
+        getattr(servers, how)(s)
+    assert s.inst.desired == "running" and countdown.pending(s)["action"] == "restart"
+
+
+RUNNING = (0, json.dumps([{"State": {"Status": "running", "Health": {"Status": "healthy"}, "StartedAt": ""}}]), "")
+
+
+def test_docker_going_silent_after_stop_is_not_a_stopped_server(make_server, docker_says, monkeypatch):
+    monkeypatch.setattr(dk, "CACHE_SECONDS", 0)
+    monkeypatch.setattr(servers, "STOP_GRACE", 3)
+    monkeypatch.setattr(servers.time, "sleep", lambda sec: None)
+    s = make_server(name="pytest-hush", runtime="docker", desired="running")
+    docker_says["now"] = RUNNING
+
+    def told(self, command, **kw):
+        docker_says["now"] = None
+        return ""
+    monkeypatch.setattr(core.Server, "run", told)
+    with pytest.raises(Fail, match="can't tell whether it did"):
+        servers.stop(s, backup=False)
+    docker_says["now"] = RUNNING
+
+    def gone(self, command, **kw):
+        docker_says["now"] = (1, "[]", "Error: No such object: x")
+        return ""
+    monkeypatch.setattr(core.Server, "run", gone)
+    servers.stop(s, backup=False)                                          # a real answer still ends the wait
+
+
+def test_the_agent_keeps_a_server_whose_inspect_went_unanswered(make_server, docker_says, monkeypatch):
+    monkeypatch.setattr(dk, "available", lambda: True)
+    s = make_server(name="pytest-keep", runtime="docker", desired="running", keep_alive=True)
+    agent.reconcile(s, {}, first=False, now=time.time())
+    assert core.Server(s.name).inst.desired == "running"
+
+
+def test_a_scheduled_restart_is_not_dropped_because_docker_is_silent(make_server, docker_says, monkeypatch):
+    from mcctl import countdown
+    monkeypatch.setattr(dk, "CACHE_SECONDS", 0)
+    monkeypatch.setattr(countdown, "announce", lambda *a: None)
+    s = make_server(name="pytest-due", runtime="docker")
+    for reply, want in ((None, "done"), ((1, "[]", "Error: No such object: x"), "cancelled")):
+        docker_says["now"] = RUNNING
+        plan = countdown.schedule(s, "restart", 1, spawn=False)
+        docker_says["now"] = reply
+        did = []
+        assert countdown.run(s, plan["id"], sleep=lambda sec: None, clock=lambda: plan["at"], do=did.append) == want
+        assert bool(did) == (want == "done")

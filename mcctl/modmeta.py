@@ -66,9 +66,31 @@ class ModMeta:
 
 
 # ---------- reading a jar ----------
+CACHE_MAX = 512
+_cache = {}     # (path, markers) -> (file stamp, ModMeta). The dashboard's health line reads every jar again every 10 s.
+
+
 def inspect(path, markers, _depth=0):
-    """Read one jar. `markers` are the metadata files the server's loader accepts (loaders.Loader.markers)."""
+    """Read one jar. `markers` are the metadata files the server's loader accepts (loaders.Loader.markers). What was read is
+    remembered until the file changes and is shared between callers, so don't modify it."""
     path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return _inspect_file(path, markers, _depth)
+    key, stamp = (str(path), tuple(markers)), (st.st_size, st.st_mtime_ns, st.st_ino)
+    hit = _cache.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    meta = _inspect_file(path, markers, _depth)
+    if not meta.problem:                        # an unreadable jar is tried again: the trouble may pass
+        if len(_cache) >= CACHE_MAX:
+            _cache.clear()
+        _cache[key] = (stamp, meta)
+    return meta
+
+
+def _inspect_file(path, markers, _depth):
     try:
         with zipfile.ZipFile(path) as z:
             return _read(z, ModMeta(file=path.name), markers, _depth)

@@ -235,7 +235,12 @@ def apply(server, key, raw):
         return "saved"
     server.set_prop(s.key, v)
     if server.accepting() and s.live:
-        server.run(s.live.format(v=v, onoff="on" if v == "true" else "off"))
+        try:
+            server.run(s.live.format(v=v, onoff="on" if v == "true" else "off"))
+        except Fail as e:               # saved already: an error alone would read as if nothing had been
+            warn(f"{server.name}: {s.label} = {v} is saved, but mc couldn't apply it to the running server: {e} "
+                 "It takes effect at the next restart.")
+            return "saved" if server.mcserve_run() is not None else "restart"    # mc can't restart a world mcserve runs
         ok(f"{server.name}: {s.label} = {v} (applied now)")
         return "live"
     ok(f"{server.name}: {s.label} = {v}")

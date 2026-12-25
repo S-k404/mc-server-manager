@@ -92,6 +92,13 @@ def vm_memory_gb():
 
 _cache = {}
 CACHE_SECONDS = 1.0   # the dashboard polls state() constantly; one `docker inspect` per second is plenty
+_silent = set()       # names whose last inspect didn't say whether they exist (hung, paused, API error): not the same as "no such one"
+# What docker says when the answer really is "it isn't there": no object by that name, or no daemon that could be running it
+# (the CLI's wording for that changed between versions, and differs on Windows).
+_ABSENT = ("no such object", "no such container", "cannot connect to the docker daemon", "daemon is running",
+           "daemon is not running",
+           "open //./pipe/dockerdesktoplinuxengine: the system cannot find the file specified",
+           "cannot connect to podman")
 
 
 def inspect(name, fresh=False):
@@ -99,12 +106,25 @@ def inspect(name, fresh=False):
     if hit and not fresh and time.monotonic() - hit[0] < CACHE_SECONDS:
         return hit[1]
     r = quiet("inspect", name)
-    try:
-        data = json.loads(r.stdout)[0] if r is not None and r.returncode == 0 else None
-    except (ValueError, IndexError):
-        data = None
+    data = None
+    if r is not None and r.returncode == 0:
+        try:
+            data = json.loads(r.stdout)[0]
+        except (ValueError, IndexError):
+            pass
+    absent = r is not None and r.returncode != 0 and any(said in (r.stderr or "").lower() for said in _ABSENT)
+    if data is None and not absent and docker_path():
+        _silent.add(name)
+    else:
+        _silent.discard(name)
     _cache[name] = (time.monotonic(), data)
     return data
+
+
+def unanswered(name):
+    """True when Docker is installed but didn't say whether `name` exists or runs. Ask before doing what needs it stopped."""
+    inspect(name)
+    return name in _silent
 
 
 def forget(name):

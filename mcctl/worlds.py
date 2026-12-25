@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import backups, events, nbt, platform
+from .atomic import write_atomic
 from .core import die, dir_size, info, need_gb, ok, require_disk, safe_filename, warn
 
 WORLD_TYPES = ("normal", "flat", "amplified", "large_biomes")
@@ -247,41 +248,52 @@ def export_singleplayer(s, to=None):
 
 
 # ---------- world compaction & optimization ----------
-def compact_region_file(path: Path, dry_run: bool = False) -> tuple[int, int, int]:
-    """Compact an Anvil (.mca) region file by packing valid chunks and removing unused dead sectors.
-    Returns (original_bytes, new_bytes, chunk_count)."""
+FORCE_UPGRADE_LIMIT = 6 * 3600          # a big world takes hours to convert; a server killed half way through leaves it damaged
+
+
+def compact_region_file(path: Path, dry_run: bool = False, name: str | None = None) -> tuple[int, int, int]:
+    """Pack the chunks of an Anvil (.mca) region file together, without the unused sectors between them.
+    Returns (original_bytes, new_bytes, chunk_count).
+
+    Compaction only moves chunks. It never reads their contents (any compression, and the one-byte stub of an oversized chunk
+    kept in a .mcc file, is copied as it is) and never decides that one is bad: when any header entry doesn't add up (into the
+    header, past the end of the file, a length that doesn't fit its sectors) the whole file is left exactly as it was. So is a
+    file whose header is blank while data follows it. Each file left alone for such a reason is named (`name`) in a warning."""
+    def left_alone(why):
+        warn(f"Left {name or path.name} as it was: {why}.")
+
     try:
         data = path.read_bytes()
-    except OSError:
+    except OSError as e:
+        left_alone(f"it couldn't be read ({e.strerror or e})")
         return 0, 0, 0
 
     orig_size = len(data)
     if orig_size < 8192:
+        if orig_size:                               # an empty file is normal: the game makes them
+            left_alone("it looks damaged (shorter than a region file's header)")
+        return orig_size, orig_size, 0
+    if orig_size > 8192 and data[:8192] == bytes(8192):
+        left_alone("it looks damaged (its header is blank but data follows)")
         return orig_size, orig_size, 0
 
-    locations = data[:4096]
-    timestamps = data[4096:8192]
-
-    valid_chunks = []
+    chunks = []
     for i in range(1024):
-        loc_offset = i * 4
-        off = (locations[loc_offset] << 16) | (locations[loc_offset + 1] << 8) | locations[loc_offset + 2]
-        cnt = locations[loc_offset + 3]
-        if off < 2 or cnt == 0:
+        entry = data[i * 4 : i * 4 + 4]
+        if entry == bytes(4):
             continue
+        off, cnt = int.from_bytes(entry[:3], "big"), entry[3]
         start = off * 4096
-        if start + 4 > orig_size:
-            continue
-        chunk_len = int.from_bytes(data[start : start + 4], "big")
-        total_chunk_bytes = chunk_len + 4
-        if chunk_len <= 1 or start + total_chunk_bytes > orig_size:
-            continue
-        comp_type = data[start + 4]
-        if (comp_type & 0x7F) not in (1, 2, 3):
-            continue
-        chunk_bytes = data[start : start + total_chunk_bytes]
-        ts = timestamps[loc_offset : loc_offset + 4]
-        valid_chunks.append((i, chunk_bytes, ts))
+        length = int.from_bytes(data[start : start + 4], "big")
+        if off < 2 or start + 5 > orig_size or not 1 <= length <= cnt * 4096 - 4 or start + 4 + length > orig_size:
+            left_alone("it looks damaged (a header entry doesn't add up)")
+            return orig_size, orig_size, len(chunks)
+        chunks.append((i, data[start : start + 4 + length], data[4096 + i * 4 : 4096 + i * 4 + 4]))
+
+    if not chunks and orig_size > 8192 and path.parent.name == "region":
+        # entities/ and poi/ files are emptied like this in play; a region file loses its chunks only by damage
+        left_alone("it looks damaged (its header lists no chunks but data follows)")
+        return orig_size, orig_size, 0
 
     # Reconstruct compacted file
     new_locations = bytearray(4096)
@@ -289,39 +301,31 @@ def compact_region_file(path: Path, dry_run: bool = False) -> tuple[int, int, in
     out_body = bytearray()
     current_sector = 2
 
-    for idx, c_bytes, ts in valid_chunks:
-        pad = (4096 - (len(c_bytes) % 4096)) % 4096
-        sec_count = (len(c_bytes) + pad) // 4096
-        if sec_count > 255:
-            sec_count = 255
+    for idx, c_bytes, ts in chunks:
+        sec_count = (len(c_bytes) + 4095) // 4096
         loc_offset = idx * 4
-        new_locations[loc_offset] = (current_sector >> 16) & 0xFF
-        new_locations[loc_offset + 1] = (current_sector >> 8) & 0xFF
-        new_locations[loc_offset + 2] = current_sector & 0xFF
-        new_locations[loc_offset + 3] = sec_count
+        new_locations[loc_offset : loc_offset + 4] = current_sector.to_bytes(3, "big") + bytes([sec_count])
         new_timestamps[loc_offset : loc_offset + 4] = ts
         out_body.extend(c_bytes)
-        if pad:
-            out_body.extend(b"\x00" * pad)
+        out_body.extend(b"\x00" * (sec_count * 4096 - len(c_bytes)))
         current_sector += sec_count
 
     compacted = bytes(new_locations) + bytes(new_timestamps) + bytes(out_body)
     new_size = len(compacted)
-
-    if new_size < orig_size and not dry_run:
-        part = path.with_name(path.name + ".part")
+    if new_size >= orig_size:
+        return orig_size, orig_size, len(chunks)
+    if not dry_run:
         try:
-            part.write_bytes(compacted)
-            part.replace(path)
-        except OSError:
-            part.unlink(missing_ok=True)
-            return orig_size, orig_size, len(valid_chunks)
-
-    return orig_size, new_size if new_size < orig_size else orig_size, len(valid_chunks)
+            write_atomic(path, compacted)                  # on disk in full before it replaces the region file
+        except OSError as e:
+            left_alone(f"the smaller copy couldn't be written ({e.strerror or e})")
+            return orig_size, orig_size, len(chunks)
+    return orig_size, new_size, len(chunks)
 
 
-def run_force_upgrade(s):
-    """Run the server with --forceUpgrade --eraseCache to convert legacy chunk formats and rebuild lighting."""
+def run_force_upgrade(s, backup=None):
+    """Run the server with --forceUpgrade --eraseCache to convert legacy chunk formats and rebuild lighting. The server starts
+    normally once it has converted the world, so "stop" is typed into its console straight away (it is read on the first tick)."""
     if s.docker:
         die("World force-upgrade via container is not supported offline. Run `mc world compact` without --upgrade.")
     from . import provision
@@ -329,10 +333,23 @@ def run_force_upgrade(s):
     inst = s.inst
     java = provision.ensure_java(inst.java_major)
     argv = [str(java), *s.java_flags(), "--forceUpgrade", "--eraseCache"]
-    res = subprocess.run(argv, cwd=str(s.dir), capture_output=True, text=True, timeout=600)
-    if res.returncode != 0:
-        err = res.stderr[-400:] if res.stderr else res.stdout[-400:]
-        die(f"World upgrade failed (exit code {res.returncode}): {err}")
+    proc = subprocess.Popen(argv, cwd=str(s.dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors="replace")
+    try:
+        out, err = proc.communicate("stop\n", timeout=FORCE_UPGRADE_LIMIT)
+    except BaseException as e:                              # too long, or Ctrl-C: ask it to stop (it saves), kill only if it won't
+        proc.terminate()
+        try:
+            proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        if isinstance(e, subprocess.TimeoutExpired):
+            before = f"The backup taken before it is backups/{s.name}/{backup.name}." if backup else "No backup was taken before it."
+            die(f"World upgrade of '{s.name}' did not finish in {FORCE_UPGRADE_LIMIT // 3600} hours and was stopped. {before}")
+        raise
+    if proc.returncode != 0:
+        die(f"World upgrade failed (exit code {proc.returncode}): {(err or out or '')[-400:]}")
 
 
 def compact_world(s, dry_run: bool = False, upgrade: bool = False, backup: bool = True, say=None):
@@ -342,16 +359,21 @@ def compact_world(s, dry_run: bool = False, upgrade: bool = False, backup: bool 
         die(f"'{s.name}' has no world yet. Start it once first.")
 
     with s.op_lock("compacting the world"):
+        s.require_stopped("compact its world")          # inside the lock: a start can't slip in between the check and the work
+        made = None
         if backup and not dry_run:
             if say:
                 say(f"Backing up '{s.name}' before compacting...")
-            backups.make_backup(s, label="pre-compact")
+            made = backups.make_backup(s, label="pre-compact")
+            if backups.status(made) != "verified":
+                die("The pre-compact backup failed verification, so nothing was changed. Fix the world or free disk space, "
+                    "then retry.")
             backups.prune(s, s.inst.backup_keep, quiet=True)
 
         if upgrade and not dry_run:
             if say:
                 say(f"Running Minecraft chunk upgrade (--forceUpgrade) on '{s.name}'...")
-            run_force_upgrade(s)
+            run_force_upgrade(s, made)
 
         mca_files = []
         for d in s.world_dirs():
@@ -364,7 +386,7 @@ def compact_world(s, dry_run: bool = False, upgrade: bool = False, backup: bool 
         after_bytes = 0
 
         for p in mca_files:
-            orig, new, chunks = compact_region_file(p, dry_run=dry_run)
+            orig, new, chunks = compact_region_file(p, dry_run=dry_run, name=str(p.relative_to(s.dir)))
             before_bytes += orig
             after_bytes += new
             total_chunks += chunks
@@ -373,7 +395,7 @@ def compact_world(s, dry_run: bool = False, upgrade: bool = False, backup: bool 
 
         if not dry_run:
             for d in s.world_dirs():
-                for part in d.rglob("*.part"):
+                for part in d.rglob("*.mca.part"):          # left by an interrupted compaction of an older mc
                     try:
                         part.unlink(missing_ok=True)
                     except OSError:

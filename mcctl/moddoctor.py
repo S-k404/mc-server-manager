@@ -660,6 +660,7 @@ def fix_now(s, warn_seconds=30, sleep=time.sleep):
     """`fix` for a server that is RUNNING: warn the players, stop it, fix, start it again (it comes back even if the fix found nothing or
     failed). Returns (what was done, findings still open) like `fix`."""
     from . import servers
+    s.refuse_if_mcserve()               # before the players are warned about a restart mc isn't allowed to do
     was_up = s.up()
     if was_up:
         if s.accepting():

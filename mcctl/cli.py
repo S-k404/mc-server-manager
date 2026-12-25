@@ -802,6 +802,9 @@ def console_cmd():
     s = one()
     if not s.up():
         die(f"'{s.name}' is not running.  (Tip: `mc` opens the live screen, which also lets you start it.)")
+    if s.owner() == "mcserve":
+        die(f"'{s.name}' runs under mcserve, so its console is in the mcserve portal. "
+            f"One command at a time still works: mc -s {s.name} cmd list")
     console.print("[dim]Tip: plain [bold]mc[/bold] shows this console next to live status, players, files and more.[/]")
     if s.docker:
         console.print(f"Opening '{s.name}' console (Docker). Type commands; leave it running with [bold]Ctrl-c[/].")
@@ -1219,6 +1222,7 @@ def set_cmd(key: Optional[str] = typer.Argument(None, help="Setting name (see `m
     s = one()
     if key is None:
         running = s.accepting()
+        unreadable = None                   # why the game rules can't be read, once one of them couldn't
         for section, group in _sections(s):
             t = Table(box=None, title=f"[bold cyan]{section}[/]", title_justify="left", show_header=False)
             t.add_column(style="bold", min_width=20)
@@ -1226,12 +1230,19 @@ def set_cmd(key: Optional[str] = typer.Argument(None, help="Setting name (see `m
             t.add_column(style="green", min_width=4)
             t.add_column(style="dim")
             for st in group:
-                val = settings_schema.current(s, st, running)
+                val = None
+                if not (unreadable and st in settings_schema.GAMERULES):
+                    try:
+                        val = settings_schema.current(s, st, running)
+                    except Fail as e:       # RCON off or silent: show "-", and don't wait for it again for every other rule
+                        unreadable = e
                 live = "live" if st.live or st in settings_schema.GAMERULES else ""
                 t.add_row(st.key, "-" if val is None else val, live, st.label)
             console.print(t)
         if not running:
             console.print("[dim]Game rules show when the server is running.[/]")
+        if unreadable:
+            console.print(f"Game rules couldn't be read: {unreadable}", style="dim", markup=False)
         console.print("[dim]Change with: mc set <name> <value>   ('live' = applies without restart)[/]")
         return
     if value is None:

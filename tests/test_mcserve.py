@@ -2,20 +2,25 @@
 the start guard on busy ports, and copies that never carry mcserve's identity."""
 import json
 import os
+import time
 import zipfile
 
 import pytest
 from typer.testing import CliRunner
 
-from mcctl import agent, backups, cli, config, core, countdown, files, servers
+from mcctl import agent, backups, cli, config, core, countdown, files, servers, settings_schema
 from mcctl import container as dk
 from mcctl.core import Fail
+from mcctl.rcon import RconTimeout
 
 DEAD_PID = 999999             # above the highest pid macOS and Linux hand out by default: never alive
 
 
-def marker(s, runtime="native", pid=None, container=None):
-    data = {"schema": 1, "runtime": runtime, "pid": pid, "container": container, "runtime_pid": os.getpid(), "started": 1766400000.5}
+STARTED = time.time()       # as mcserve writes it: just after the process it names was started
+
+
+def marker(s, runtime="native", pid=None, container=None, started=STARTED):
+    data = {"schema": 1, "runtime": runtime, "pid": pid, "container": container, "runtime_pid": os.getpid(), "started": started}
     (s.dir / core.MCSERVE_MARKER).write_text(json.dumps(data), encoding="utf-8")
     return data
 
@@ -42,10 +47,16 @@ def test_a_native_marker_is_live_only_while_its_process_lives(make_server):
     assert s.mcserve_run() is None and s.owner() is None
     marker(s, pid=os.getpid())
     assert s.mcserve_run()["runtime"] == "native" and s.owner() == "mcserve" and s.up()
-    assert s.java_pid() == os.getpid() and s.started_at() == 1766400000.5
+    assert s.java_pid() == os.getpid() and s.started_at() == STARTED
     marker(s, pid=DEAD_PID)
     assert s.mcserve_run() is None and s.owner() is None and not s.up() and s.state() == "stopped"
     assert (s.dir / core.MCSERVE_MARKER).exists()                   # a stale marker is ignored, never deleted
+
+
+def test_a_marker_older_than_the_process_it_names_is_stale(make_server):
+    s = make_server()
+    marker(s, pid=os.getpid(), started=1000.0)                      # left from before a reboot; the number is somebody else's now
+    assert s.mcserve_run() is None and s.owner() is None
 
 
 @pytest.mark.parametrize("text", ["", "not json", "[1, 2]", '{"runtime": "native", "pid": null}', '{"runtime": "native", "pid": true}',
@@ -262,3 +273,123 @@ def test_vpn_stop_all_skips_an_mcserve_world_with_a_note(live, monkeypatch):
     monkeypatch.setattr(vpn.dk, "available", lambda: False)
     vpn.stop(stop_all=True)
     assert stopped == [] and any("Skipped 'pytest-a': it is running under mcserve" in m for m in said)
+
+
+# ----- the console of a world mcserve runs: RCON or nothing -----
+@pytest.fixture
+def typed(monkeypatch):
+    """Every tmux command mc tries to run."""
+    calls = []
+    monkeypatch.setattr(core, "tmux", lambda *a, **k: calls.append(a))
+    return calls
+
+
+def test_a_silent_rcon_answers_no_question_and_refuses_every_command(live, typed):
+    assert live.run("list", wait=0) == "" and live.run("tick query", wait=0) == ""
+    for command in ("save-off", "save-on", "ban someone", "say hi"):
+        with pytest.raises(Fail, match="mcserve portal"):
+            live.run(command, wait=0)
+    with pytest.raises(Fail, match="mcserve portal"):
+        live.send("stop")
+    assert typed == []                                              # nothing typed at a session that isn't mc's to type into
+
+
+def test_no_backup_is_made_while_saving_cannot_be_paused(live, typed, monkeypatch):
+    monkeypatch.setattr(core, "port_open", lambda *a, **k: True)
+    (live.dir / "world").mkdir()
+    (live.dir / "world" / "level.dat").write_bytes(b"x")
+    with pytest.raises(Fail, match="world saving can't be paused"):
+        backups.make_backup(live)
+    assert not list(live.backups_dir.glob("*.zip*")) and typed == []
+
+
+def test_a_backup_pauses_saving_over_rcon_when_it_answers(live, monkeypatch):
+    sent = []
+    monkeypatch.setattr(core, "port_open", lambda *a, **k: True)
+    monkeypatch.setattr(core.Server, "run", lambda self, command, **k: sent.append(command) or "There are 0 of a max of 20 players online:")
+    (live.dir / "world").mkdir()
+    (live.dir / "world" / "level.dat").write_bytes(b"x")
+    assert backups.make_backup(live).exists()
+    assert sent == ["list", "save-off", "save-all flush", "save-on"]
+
+
+def test_the_console_and_a_live_mod_fix_are_refused_before_anything_happens(live, monkeypatch):
+    from mcctl import moddoctor
+    sent = []
+    monkeypatch.setattr(core.Server, "run", lambda self, command, **k: sent.append(command) or "")
+    result = CliRunner().invoke(cli.app, ["-s", live.name, "console"])
+    assert result.exit_code == 1 and "console is in the mcserve portal" in str(result.exception)
+    with pytest.raises(Fail) as e:
+        moddoctor.fix_now(live, sleep=lambda seconds: None)
+    assert str(e.value) == REFUSED and sent == []                   # no "restarting in 30 seconds" to players mc can't restart
+
+
+def test_an_rcon_port_that_mc_is_about_to_change_never_blocks_a_start(make_server, monkeypatch):
+    make_server(props={"rcon.port": "25575"})                                    # running: it holds 25575
+    s = make_server("pytest-b", port=25566, props={"rcon.port": "25575"})        # still on Minecraft's default
+    monkeypatch.setattr(servers, "port_open", lambda host, port, timeout=1.5: port == 25575)
+
+    class Reached(Exception):
+        pass
+
+    def reached(self, used_ports=()):
+        raise Reached(self.rcon_port_for(used_ports))
+    monkeypatch.setattr(core.Server, "ensure_rcon", reached)
+    with pytest.raises(Reached) as e:
+        servers.start(s, force_mods=True)
+    assert e.value.args == (25576,)
+
+
+def test_a_silent_docker_leaves_an_mcserve_docker_world_unknown_not_stopped(make_server, monkeypatch):
+    s = make_server()                                              # mc runs it natively, mcserve in a container
+    marker(s, runtime="docker", container="mcserve-pytest-a")
+    monkeypatch.setattr(dk, "docker_path", lambda: "/usr/local/bin/docker")
+    monkeypatch.setattr(dk, "_cache", {})
+    monkeypatch.setattr(dk, "_silent", set())
+    monkeypatch.setattr(dk, "quiet", lambda *a, **k: None)
+    for act in (lambda: s.require_stopped("restore a backup"), lambda: backups.make_backup(s), lambda: servers.stop(s)):
+        with pytest.raises(Fail, match="Docker isn't answering"):
+            act()
+    sent = []
+    monkeypatch.setattr(core.Server, "_mc_up", lambda self, sessions=None: True)       # mc's own session is there for all to see
+    monkeypatch.setattr(core.Server, "run", lambda self, command, **k: sent.append(command) or "")
+    servers.stop(s, backup=False, wait=False)
+    assert sent == ["stop"]                                        # so stopping it still works
+
+
+# ----- settings of a world whose console mc can't reach -----
+class MuteRcon:
+    def command(self, command, timeout=None):
+        raise RconTimeout("no answer")
+
+
+@pytest.mark.parametrize("rcon", [None, MuteRcon()], ids=["rcon-off", "rcon-silent"])
+def test_mc_set_shows_dashes_for_game_rules_it_cannot_read(live, typed, monkeypatch, rcon):
+    monkeypatch.setattr(core, "port_open", lambda *a, **k: True)
+    monkeypatch.setattr(core.Server, "rcon", lambda self: rcon)
+    asked, real = [], core.Server.run
+    monkeypatch.setattr(core.Server, "run", lambda self, command, **k: asked.append(command) or real(self, command, **k))
+    result = CliRunner().invoke(cli.app, ["-s", live.name, "set"])
+    assert result.exit_code == 0, result.output
+    assert "keep_inventory" in result.output and "Game rules couldn't be read" in result.output
+    assert len(asked) == 1 and typed == []                          # one refusal is enough: not one wait per rule
+
+
+def test_a_setting_that_cannot_be_applied_live_is_reported_as_saved(live, typed, monkeypatch):
+    monkeypatch.setattr(core, "port_open", lambda *a, **k: True)
+    result = CliRunner().invoke(cli.app, ["-s", live.name, "set", "difficulty", "hard"])
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert live.prop("difficulty") == "hard"
+    assert "is saved, but mc couldn't apply it" in said and "Restart to apply" not in said      # mc can't restart this one
+
+
+def test_a_failed_live_change_on_mcs_own_server_asks_for_a_restart(make_server, monkeypatch):
+    s = make_server()
+
+    def mute(self, command, **k):
+        raise Fail("no answer")
+
+    monkeypatch.setattr(core.Server, "accepting", lambda self: True)
+    monkeypatch.setattr(core.Server, "run", mute)
+    assert settings_schema.apply(s, "difficulty", "hard") == "restart" and s.prop("difficulty") == "hard"

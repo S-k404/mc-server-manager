@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from . import container as dk
 from . import events, servers
 from .atomic import write_json_atomic
 from .core import ROOT, die, ok
@@ -77,7 +78,7 @@ def schedule(s, action, seconds, spawn=True, now=None):
     current = pending(s, now)
     if current:
         die(f"'{s.name}' already has a countdown ({current['action']}). Cancel it first: mc -s {s.name} cancel")
-    plan = {"action": action, "at": (now or time.time()) + seconds, "id": secrets.token_hex(4)}
+    plan = {"action": action, "at": (now or time.time()) + seconds, "id": secrets.token_hex(4), "up": s.up()}
     s.state_dir.mkdir(exist_ok=True)
     write_json_atomic(_path(s), plan, indent=None)
     events.add(s.name, action, f"{action} scheduled in {label(seconds)}")
@@ -98,6 +99,14 @@ def cancel(s, say=True, now=None):
     if say and s.accepting():
         s.run(f"say The {plan['action']} was cancelled.")
     ok(f"Cancelled the {plan['action']} of '{s.name}'.")
+
+
+def drop(s, action):
+    """Forget a pending countdown of this kind, quietly: a stop (or a restart done now) has overtaken it."""
+    plan = pending(s)
+    if plan and plan["action"] == action:
+        _path(s).unlink(missing_ok=True)
+        events.add(s.name, "info", f"the scheduled {action} was dropped: the server was stopped")
 
 
 def announce(s, action, seconds):
@@ -127,5 +136,8 @@ def run(s, plan_id, sleep=time.sleep, clock=time.time, do=None):
             break
         sleep(min(1.0, left))
     _path(s).unlink(missing_ok=True)
+    if plan["action"] == "restart" and plan.get("up") and not s.up() and not (s.docker and dk.unanswered(s.container)):
+        events.add(s.name, "info", "no restart: the server stopped during the countdown")   # /stop in the game, or a crash
+        return "cancelled"
     (do or {"restart": servers.restart, "stop": servers.stop}[plan["action"]])(s)
     return "done"

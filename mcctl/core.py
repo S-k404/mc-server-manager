@@ -634,15 +634,20 @@ class Server:
         return f"minecraftvps-{self.name}"
 
     # ----- mcserve (the web portal that can share this MC_HOME; see README "Using with mcserve") -----
+    def _mcserve_marker(self):
+        """What mcserve's run marker says, live or stale; {} when there is none or it can't be read."""
+        try:
+            m = json.loads((self.dir / MCSERVE_MARKER).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return m if isinstance(m, dict) else {}
+
     def mcserve_run(self):
         """mcserve's run marker (servers/<name>/.mcserve-run.json) when mcserve runs this world right now, else None. Live means
         its native process is alive, or its container is running/restarting. A stale marker is ignored and never deleted: mcserve
         cleans up its own. Docker being down or slow can't block this for long (container.quiet has a timeout)."""
-        try:
-            m = json.loads((self.dir / MCSERVE_MARKER).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(m, dict):
+        m = self._mcserve_marker()
+        if not m:
             return None
         if m.get("runtime") == "docker":
             name = m.get("container")
@@ -654,7 +659,16 @@ class Server:
         if type(pid) is not int or pid <= 0:
             return None
         import psutil
-        return m if psutil.pid_exists(pid) else None
+        if not psutil.pid_exists(pid):
+            return None
+        started = m.get("started")
+        try:
+            born = psutil.Process(pid).create_time()
+        except psutil.Error:
+            return m                                    # it exists but can't be looked at: believe the marker
+        if isinstance(started, (int, float)) and born > started + 60:
+            return None                                 # younger than the marker: the number was reused (after a reboot)
+        return m
 
     def owner(self, sessions=None):
         """Who runs this world now: "mcserve" (a live mcserve marker), "mc" (mc's own tmux session, Windows process or
@@ -793,14 +807,19 @@ class Server:
         return None
 
     # ----- RCON -----
-    def ensure_rcon(self, used_ports=()):
-        """Make sure RCON is enabled with a strong password on a free port."""
-        p = self.props()
-        port = self.inst.rcon_port or int(p.get("rcon.port", 0) or 0)
+    def rcon_port_for(self, used_ports=()):
+        """The RCON port ensure_rcon sets: the one this server has, unless it has none or that one belongs to another server."""
+        port = self.inst.rcon_port or int(self.prop("rcon.port", "0") or 0)
         if not port or port == 25575 and self.port != 25565 or port in used_ports:
             port = self.port + 10
             while port in used_ports:
                 port += 1
+        return port
+
+    def ensure_rcon(self, used_ports=()):
+        """Make sure RCON is enabled with a strong password on a free port."""
+        p = self.props()
+        port = self.rcon_port_for(used_ports)
         if p.get("enable-rcon") != "true":
             self.set_prop("enable-rcon", "true")
         if len(p.get("rcon.password", "")) < 20:
@@ -833,6 +852,8 @@ class Server:
 
     def send(self, command):
         """Type a command into the server console (no reply)."""
+        if self.mcserve_run() is not None:          # mcserve holds that console: mc has no session or container to type into
+            die(f"Couldn't reach '{self.name}': it runs under mcserve and RCON doesn't answer. Use the mcserve portal.")
         if self.docker:
             from . import container as dk
             dk.send_stdin(self.container, command)
@@ -870,6 +891,8 @@ class Server:
                 if os.environ.get("MC_DEBUG"):
                     print(f"[debug] RCON failed for {command!r}: {e}; using console", flush=True)
                 # RCON not up yet (still starting): fall back to the console
+        if is_idempotent(command) and not command.lstrip().lower().startswith("save-") and self.mcserve_run() is not None:
+            return ""       # a question, and only RCON reaches a world mcserve runs: no answer. (Anything else is refused by send.)
         start = self.log_size()
         self.send(command)
         time.sleep(wait)
@@ -894,6 +917,19 @@ class Server:
         self.refuse_if_mcserve()
         if self.up():
             die(f"Stop '{self.name}' before you {action}: mc -s {self.name} stop")
+        self.refuse_if_docker_is_silent()
+
+    def refuse_if_docker_is_silent(self):
+        """up() says False when Docker doesn't reply. That is good enough for a status line, not for touching the world's files.
+        Asked about mc's own container and about the one an mcserve marker names (which reads as stale then)."""
+        from . import container as dk
+        names = [self.container] if self.docker else []
+        marker = self._mcserve_marker()
+        if marker.get("runtime") == "docker" and isinstance(marker.get("container"), str) and marker["container"]:
+            names.append(marker["container"])
+        if any(dk.unanswered(n) for n in names):
+            die(f"Docker isn't answering, so mc can't tell whether '{self.name}' is stopped. Nothing was changed; "
+                "try again when Docker Desktop responds.")
 
     # ----- paths -----
     @property
