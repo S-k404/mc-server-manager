@@ -26,6 +26,12 @@ redirects the forwarded port to the chosen server's port via `VPN_PORT_FORWARDIN
    and the dashboard's Network tab has an "Exit city..." button. It applies the next `mc vpn start`. Names are checked before they reach
    the env file (letters, spaces and `. ' - ,` only). A name gluetun doesn't know for Proton stops the VPN from starting
    (`mc vpn logs vpn` says so); not checked live which city names Proton offers.
+   **A Wi-Fi that drops WireGuard (without the Mac's own Proton running):** `mc vpn setup --openvpn` connects the container with OpenVPN over TCP
+   instead (`VPN_TYPE=openvpn`, `OPENVPN_PROTOCOL=tcp`). It asks for Proton's OpenVPN user name and password (account.proton.me -> VPN -> OpenVPN / IKEv2;
+   not the account's own login; the password is asked hidden, never printed, and `redact.py` already hides `OPENVPN_PASSWORD`). `+pmp` is added to the
+   user name: that is how Proton is asked for a forwarded port with OpenVPN. Place, forwarding, the sign-in proxy and the forwarder are the same;
+   `WIREGUARD_MTU` is not passed. `mc vpn setup --key ...` (or the dashboard) switches back to WireGuard. **Built 2026-10-09, NOT verified live** (gluetun's
+   Proton OpenVPN TCP port and whether this firewall lets it through are unchecked).
 3. `mc vpn start` (or `mc up`). `mc vpn` shows health, exit and the address; `mc vpn address` prints/copies it;
    `mc vpn logs [vpn|forward]`. `mc speedtest` keeps its latency to the address (`tunnel/latency.json`, only for that exact address and
    for a day), and `mc vpn`, `mc vpn address` and the Network tab show it next to the address, so two cities can be compared.
@@ -38,7 +44,7 @@ redirects the forwarded port to the chosen server's port via `VPN_PORT_FORWARDIN
    **Managed network or firewall:** if it blocks the container's plain WireGuard (UDP), the stack only connects while this Mac's own
    Proton VPN (its Stealth protocol passes) is on; the container's tunnel then runs inside it. gluetun cannot speak Proton's Stealth
    protocol. The nearest thing it offers is OpenVPN over TCP (`VPN_TYPE=openvpn`, `OPENVPN_PROTOCOL=tcp`, `OPENVPN_ENDPOINT_PORT=443`,
-   username with `+pmp` appended for port forwarding, from Proton's OpenVPN credentials). Not built; whether a given firewall lets it through is unknown.
+   username with `+pmp` appended for port forwarding, from Proton's OpenVPN credentials): `mc vpn setup --openvpn`. Not verified live; whether a given firewall lets it through is unknown.
    **Packet size (MTU) when this Mac's own VPN is on:** the container's tunnel then runs inside the Mac's. gluetun's default WireGuard MTU is 1400, which
    does not fit through the outer tunnel: small packets (Proton's port request, a status ping) pass while big ones (a TLS handshake, a login) are dropped, so the
    address looks fine but nobody can really join, and gluetun may report "unhealthy". `mc vpn start` therefore passes `WIREGUARD_MTU=1280` while the Mac's VPN is on

@@ -171,7 +171,7 @@ def test_search_filters_to_datapacks_for_the_servers_version(make_server, monkey
 def test_resource_pack_downloads_checks_and_sets_both_properties(make_server, monkeypatch):
     s = make_server()
     pack = make_zip(s.dir / "src.zip", {"pack.mcmeta": "{}"})
-    monkeypatch.setattr(resourcepack, "download", lambda url, dest: (dest.write_bytes(pack.read_bytes()), dest)[1])
+    monkeypatch.setattr(resourcepack, "download", lambda url, dest, **kw: (dest.write_bytes(pack.read_bytes()), dest)[1])
     digest = resourcepack.set_pack(s, "https://example.com/pack.zip", required=True)
     cur = resourcepack.current(s)
     assert cur["url"] == "https://example.com/pack.zip" and cur["sha1"] == digest and cur["required"]
@@ -179,7 +179,7 @@ def test_resource_pack_downloads_checks_and_sets_both_properties(make_server, mo
         with pytest.raises(Fail):
             resourcepack.set_pack(s, bad)
     notpack = make_zip(s.dir / "other.zip", {"readme.txt": "x"})
-    monkeypatch.setattr(resourcepack, "download", lambda url, dest: (dest.write_bytes(notpack.read_bytes()), dest)[1])
+    monkeypatch.setattr(resourcepack, "download", lambda url, dest, **kw: (dest.write_bytes(notpack.read_bytes()), dest)[1])
     with pytest.raises(Fail, match="isn't a resource pack"):
         resourcepack.set_pack(s, "https://example.com/readme.zip")
     resourcepack.clear(s)
@@ -199,3 +199,26 @@ def test_find_configs_matches_mod_slugs_loosely(make_server):
     assert [p.name for p in files.find_configs(s, "voice-chat")] == ["voicechat-server.properties"]
     assert [p.name for p in files.find_configs(s, "fabric-api")] == ["fabric_api.toml"]
     assert files.find_configs(s, "krypton") == [] and files.find_configs(s, "") == []
+
+
+def test_find_configs_also_matches_the_mod_id_not_just_the_slug(make_server):
+    """Simple Voice Chat: Modrinth slug simple-voice-chat, mod id and config folder voicechat."""
+    import json
+    import zipfile
+    s = make_server()
+    s.mods_dir.mkdir()
+    jar = s.mods_dir / "voicechat-fabric-2.5.jar"
+    with zipfile.ZipFile(jar, "w") as z:
+        z.writestr("fabric.mod.json", json.dumps({"schemaVersion": 1, "id": "voicechat", "version": "2.5",
+                                                  "provides": ["svc"], "jars": [{"file": "META-INF/jars/inner.jar"}]}))
+    (s.dir / "mods.lock.json").write_text(json.dumps({"schema": 1, "mods": {"p1": {
+        "project_id": "p1", "slug": "simple-voice-chat", "title": "Simple Voice Chat", "version_id": "v",
+        "version_number": "2.5", "filename": jar.name, "sha1": "x"}}, "manual": []}))
+    (s.dir / "config" / "voicechat").mkdir(parents=True)
+    (s.dir / "config" / "voicechat" / "voicechat-server.properties").write_text("port=24454")
+    assert files.find_configs(s, "simple-voice-chat") == []                       # the slug alone finds nothing
+    ids = mods.mod_ids(s, "simple-voice-chat")
+    assert "voicechat" in ids and "svc" in ids
+    assert [p.name for p in files.find_configs(s, "simple-voice-chat", *ids)] == ["voicechat-server.properties"]
+    assert mods.mod_ids(s, jar.name) == ids                                       # a hand-added jar is looked up by filename
+    assert mods.mod_ids(s, "nothing-installed") == [] and mods.mod_ids(s, "../x.jar") == []

@@ -22,7 +22,7 @@ def set_pack(s, url, required=None):
     if p.scheme not in ("http", "https") or not p.hostname or any(c in url for c in "\r\n \t"):
         die("Give a direct http(s) link to the pack's .zip (no spaces).")
     with tempfile.TemporaryDirectory() as tmp:
-        f = download(url, Path(tmp) / "pack.zip")
+        f = download(url, Path(tmp) / "pack.zip", max_bytes=MAX_MB * 1_000_000)      # stops at the cap, not after the whole file
         size = f.stat().st_size / 1e6
         if size > MAX_MB:
             die(f"That file is {size:.0f} MB; resource packs over {MAX_MB} MB can't be served.")

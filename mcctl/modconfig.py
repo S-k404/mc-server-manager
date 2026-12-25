@@ -147,7 +147,7 @@ def problems(items):
     return [i for i in items if i.level == "error"]
 
 
-def fix(s, items=None, say=print):
+def fix(s, items=None, say=None):
     """Repair what check() found. The server must be stopped for anything that touches files. Returns the sentences it did."""
     items = items if items is not None else check(s)
     todo = [i for i in problems(items) if i.action]
@@ -171,6 +171,7 @@ def fix(s, items=None, say=print):
             note = voice.ensure_port(s)
             if note:
                 done.append(note)
-    for line in done:
-        say(line)
+    if say:
+        for line in done:
+            say(line)
     return done

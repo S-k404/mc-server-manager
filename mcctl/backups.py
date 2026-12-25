@@ -10,14 +10,14 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from . import events
+from . import events, platform
 from .atomic import write_json_atomic
-from .core import ROOT, Fail, die, info, need_gb, ok, require_disk, warn
+from .core import MCSERVE_MARKER, ROOT, Fail, dir_size, die, info, need_gb, ok, require_disk, warn
 
 
 def world_bytes(s):
     """Size of everything a backup of this server would contain."""
-    return sum(p.stat().st_size for w in s.world_dirs() for p in w.rglob("*") if p.is_file())
+    return sum(dir_size(w) for w in s.world_dirs())
 
 
 def unpacked_bytes(src):
@@ -30,7 +30,7 @@ def unpacked_bytes(src):
         except zipfile.BadZipFile:
             return 0
     if src.is_dir():
-        return sum(p.stat().st_size for p in src.rglob("*") if p.is_file())
+        return dir_size(src)                     # a file that vanishes while it is counted is simply not counted
     return 0
 
 
@@ -39,19 +39,32 @@ def make_backup(s, label="world"):
         s.backups_dir.mkdir(parents=True, exist_ok=True)
         require_disk(s.backups_dir, need_gb(world_bytes(s)), f"back up '{s.name}'")
         running = s.accepting()
-        if running:
-            s.run("save-off")
-            s.run("save-all flush", wait=3)
+        if not running:
+            s.refuse_if_docker_is_silent()      # "not running" would be a guess: a live world copied without save-off is no backup
+        if s.mcserve_run() is not None and not (running and s.run("list")):
+            die(f"'{s.name}' runs under mcserve and RCON doesn't answer, so world saving can't be paused for a safe copy. "
+                "Stop it in the mcserve portal first, or back it up from there.")
         name = s.backups_dir / f"{label}-{datetime.now():%Y%m%d-%H%M%S}.zip"
+        part = name.with_name(name.name + ".part")      # a backup is only a backup once it is complete: the name appears on success
         try:
-            with zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED) as z:
+            if running:
+                s.run("save-off")
+                s.run("save-all flush", wait=3, timeout=180)      # flushing a big world can take far longer than a normal command
+            with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
                 for world in s.world_dirs():
                     for p in world.rglob("*"):
-                        if p.is_file() and p.name != "session.lock":
-                            z.write(p, p.relative_to(s.dir))
+                        if p.is_file() and p.name not in ("session.lock", ".DS_Store", MCSERVE_MARKER):
+                            try:
+                                z.write(p, p.relative_to(s.dir))
+                            except FileNotFoundError:
+                                continue                        # the server removed a temporary file while we were reading
+            os.replace(part, name)
+        except BaseException:
+            part.unlink(missing_ok=True)                        # Ctrl-C, a full disk, SIGTERM: no half zip is left behind
+            raise
         finally:
             if running:
-                s.run("save-on")
+                _saving_back_on(s)
         result = verify(name)
     if result["ok"]:
         ok(f"'{s.name}' backed up and verified: {name.relative_to(ROOT)} ({name.stat().st_size / 1e6:.1f} MB)")
@@ -60,6 +73,19 @@ def make_backup(s, label="world"):
         warn(f"'{s.name}' backup {name.name} FAILED verification: {result['problem']}. Don't rely on it.")
         events.add(s.name, "alert", f"backup {name.name} failed verification: {result['problem']}")
     return name
+
+
+def _saving_back_on(s):
+    """Turn world saving back on after a backup. It is the one command that must not be lost (a server left with saving off
+    loses everything since), so it is tried three times and, if that fails, said loudly."""
+    for attempt in range(3):
+        try:
+            s.run("save-on")
+            return
+        except Exception as e:
+            last = e
+            time.sleep(1.0 * attempt)
+    warn(f"Couldn't turn world saving back on for '{s.name}' ({last}). Do it now: mc -s {s.name} cmd save-on")
 
 
 def list_backups(s):
@@ -106,7 +132,7 @@ def verify(p, record=True):
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
             out["sha1"] = h.hexdigest()
-    except (OSError, zipfile.BadZipFile) as e:
+    except Exception as e:                      # BadZipFile, zlib.error, an unsupported compression, a read error: all "corrupt"
         out["problem"] = str(e) or type(e).__name__
     if record and p.is_file():
         try:
@@ -190,11 +216,15 @@ def push(s, remote_name=None):
     folder = f"{r['path']}/backups/{s.name}/offsite"
     # Don't quote the whole path: the remote path usually starts with "~", which a quoted word stops the shell expanding
     # (it made a literal "~" folder and then rsync found nothing at the real one).
-    if subprocess.call([*remote.ssh_base(r), f"mkdir -p {r['path']}/backups/{shlex.quote(s.name)}/offsite"]) != 0:
+    try:
+        reached = subprocess.call([*remote.ssh_base(r), f"mkdir -p {r['path']}/backups/{shlex.quote(s.name)}/offsite"], timeout=60) == 0
+    except subprocess.TimeoutExpired:
+        reached = False
+    if not reached:
         raise Fail(f"Couldn't reach {name}. Check: mc -r {name} status")
     ssh = " ".join(["ssh", *remote.SSH_OPTS, "-p", str(r.get("port", 22))])
-    if subprocess.call(["rsync", "-a", "-e", ssh, str(chosen), f"{remote.dest(r)}:{folder}/"]) != 0:
-        raise Fail("rsync failed; nothing was removed on either side.")
+    if subprocess.call(["rsync", "-a", remote.RSYNC_IDLE, "-e", ssh, str(chosen), f"{remote.dest(r)}:{folder}/"]) != 0:
+        raise Fail("rsync failed or went quiet for too long; nothing was removed on either side.")
     ok(f"Copied {chosen.name} to {name}:{folder}/")
     events.add(s.name, "backup", f"{chosen.name} copied to {name}")
     return chosen.name
@@ -242,16 +272,30 @@ def move_world_aside(s, reason):
         ok(f"Previous world kept at backups/{s.name}/{dest.name}")
 
 
+DIMENSION_SUFFIXES = ("_nether", "_the_end")        # Paper keeps the Nether and the End in <world>_nether and <world>_the_end
+
+
+def _overworld_order(level_dat):
+    """Sort key for the level.dat files of an unpacked backup: the shallowest first, and among equals the overworld before the
+    Nether and the End (a Paper backup holds world/, world_nether/ and world_the_end/, each with its own level.dat, and they
+    came out in whatever order the disk listed them: the Nether could be installed as the overworld)."""
+    folder = level_dat.parent
+    return len(level_dat.parts), folder.name.endswith(DIMENSION_SUFFIXES), folder.name.lower(), str(level_dat)
+
+
 def install_world_from(s, src_root):
-    found = sorted(Path(src_root).rglob("level.dat"), key=lambda p: len(p.parts))
+    found = sorted(Path(src_root).rglob("level.dat"), key=_overworld_order)
     if not found:
         die("No level.dat found; that is not a Minecraft world.")
     world_dir = found[0].parent
     (world_dir / "session.lock").unlink(missing_ok=True)
-    if s.loader_info.separate_dimensions:      # Paper: <world>_nether and <world>_the_end sit next to the world
-        for suffix in ("_nether", "_the_end"):
-            sibling = world_dir.parent / (world_dir.name + suffix)
-            if sibling.is_dir():
+    if s.loader_info.separate_dimensions:
+        for suffix in DIMENSION_SUFFIXES:
+            # next to the world (a backup zip), or inside it (move_world_aside puts them inside the folder it keeps)
+            beside = world_dir.parent / (world_dir.name + suffix)
+            inside = sorted(c for c in world_dir.iterdir() if c.is_dir() and c.name.endswith(suffix))
+            sibling = beside if beside.is_dir() else (inside[0] if inside else None)
+            if sibling is not None:
                 shutil.move(str(sibling), s.dir / (s.world_name + suffix))
     shutil.move(str(world_dir), s.world_dir)
 
@@ -263,12 +307,25 @@ def _unpack(src, tmp):
         with zipfile.ZipFile(src) as z:
             z.extractall(tmp)
     elif src.is_dir():
-        shutil.copytree(src, tmp / src.name)
+        platform.clone_tree(src, tmp / src.name)
     else:
         die("Give a world .zip or folder.")
     if not any(tmp.rglob("level.dat")):
         shutil.rmtree(tmp, ignore_errors=True)
         die("No level.dat inside; that is not a Minecraft world.")
+
+
+def _refuse_newer(s, unpacked):
+    """A world from a newer Minecraft than the server's is refused (it would be damaged); an older one is said to be upgraded. The
+    unpacked copy is removed when this refuses."""
+    from . import worlds
+    try:
+        found = sorted(Path(unpacked).rglob("level.dat"), key=_overworld_order)
+        if found:
+            worlds.refuse_if_newer(s, found[0])
+    except BaseException:
+        shutil.rmtree(unpacked, ignore_errors=True)
+        raise
 
 
 def pick(s, key):
@@ -283,11 +340,12 @@ def pick(s, key):
 
 def restore(s, key):
     chosen = pick(s, key)
-    s.require_stopped("restore a backup")
     with s.op_lock("restoring a backup"):
+        s.require_stopped("restore a backup")           # inside the lock: a start can't slip in between the check and the work
         require_disk(s.backups_dir, need_gb(unpacked_bytes(chosen)), "restore this backup")
         tmp = s.backups_dir / ".restore-tmp"
         _unpack(chosen, tmp)
+        _refuse_newer(s, tmp)
         move_world_aside(s, "restore")
         install_world_from(s, tmp)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -303,12 +361,13 @@ def world_import(s, path):
     src = Path(os.path.expanduser(str(path))).resolve()
     if not src.exists():
         die(f"{src} not found.")
-    s.require_stopped("import a world")
     with s.op_lock("importing a world"):
+        s.require_stopped("import a world")
         s.backups_dir.mkdir(parents=True, exist_ok=True)
         require_disk(s.backups_dir, need_gb(unpacked_bytes(src)), "import this world")
         tmp = s.backups_dir / ".import-tmp"
         _unpack(src, tmp)
+        _refuse_newer(s, tmp)
         move_world_aside(s, "import")
         install_world_from(s, tmp)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -317,8 +376,15 @@ def world_import(s, path):
 
 def world_export(s, folder="~/Downloads"):
     dest = Path(os.path.expanduser(str(folder))).resolve()
+    try:
+        dest.mkdir(parents=True, exist_ok=True)         # before the world is zipped: a bad destination is found in a second, not after minutes
+    except OSError as e:
+        die(f"Can't write to {dest}: {e}")
+    if not os.access(dest, os.W_OK):
+        die(f"Can't write to {dest}: no permission.")
+    require_disk(dest, need_gb(world_bytes(s)), "export the world")
     z = make_backup(s, "export")
-    out = dest / f"{s.name}-world-{datetime.now():%Y%m%d-%H%M}.zip"
+    out = dest / f"{s.name}-world-{datetime.now():%Y%m%d-%H%M%S}.zip"
     shutil.move(str(z), out)
     info(f"World exported to {out}")
     return out

@@ -20,6 +20,7 @@ MAX_DEPTH = 3
 # which metadata file belongs to which loader family, and which one wins when a jar carries several
 PREFER = ("quilt.mod.json", "fabric.mod.json", "META-INF/neoforge.mods.toml", "META-INF/mods.toml",
           "paper-plugin.yml", "plugin.yml")
+YAML_KINDS = ("paper-plugin.yml", "plugin.yml")      # read by mc's own small YAML reader, which is not a full one
 FAMILY = {"quilt.mod.json": "Quilt", "fabric.mod.json": "Fabric", "META-INF/neoforge.mods.toml": "NeoForge",
           "META-INF/mods.toml": "Forge", "paper-plugin.yml": "Paper", "plugin.yml": "Paper/Bukkit"}
 
@@ -47,6 +48,7 @@ class ModMeta:
     nested: list = field(default_factory=list)       # ModMeta of the jars bundled inside this one
     foreign: tuple = ()             # metadata files of other loaders found instead (wrong loader)
     problem: str = ""               # why it couldn't be read
+    unsure: bool = False            # ... but only mc's own reader of that format (plugin.yml) failed: the jar may be perfectly good
 
     @property
     def title(self):
@@ -64,13 +66,37 @@ class ModMeta:
 
 
 # ---------- reading a jar ----------
+CACHE_MAX = 512
+_cache = {}     # (path, markers) -> (file stamp, ModMeta). The dashboard's health line reads every jar again every 10 s.
+
+
 def inspect(path, markers, _depth=0):
-    """Read one jar. `markers` are the metadata files the server's loader accepts (loaders.Loader.markers)."""
+    """Read one jar. `markers` are the metadata files the server's loader accepts (loaders.Loader.markers). What was read is
+    remembered until the file changes and is shared between callers, so don't modify it."""
     path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return _inspect_file(path, markers, _depth)
+    key, stamp = (str(path), tuple(markers)), (st.st_size, st.st_mtime_ns, st.st_ino)
+    hit = _cache.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    meta = _inspect_file(path, markers, _depth)
+    if not meta.problem:                        # an unreadable jar is tried again: the trouble may pass
+        if len(_cache) >= CACHE_MAX:
+            _cache.clear()
+        _cache[key] = (stamp, meta)
+    return meta
+
+
+def _inspect_file(path, markers, _depth):
     try:
         with zipfile.ZipFile(path) as z:
             return _read(z, ModMeta(file=path.name), markers, _depth)
     except (zipfile.BadZipFile, OSError) as e:
+        return ModMeta(file=path.name, problem=f"not a readable jar ({type(e).__name__})")
+    except Exception as e:                           # zlib.error, an unsupported compression, a bomb: a broken jar, not a crash
         return ModMeta(file=path.name, problem=f"not a readable jar ({type(e).__name__})")
 
 
@@ -78,7 +104,7 @@ def _inspect_bytes(data, name, markers, depth):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             return _read(z, ModMeta(file=name), markers, depth)
-    except (zipfile.BadZipFile, OSError):
+    except Exception:                                # a bundled jar that can't be read is skipped
         return None
 
 
@@ -95,11 +121,12 @@ def _read(z, meta, markers, depth):
             raise ValueError("metadata file is too large")
         text = z.read(use).decode("utf-8-sig", errors="replace")
         nested_paths = PARSERS[use](text, meta, z)
-    except (ValueError, KeyError, TypeError, AttributeError, tomllib.TOMLDecodeError) as e:
+    except Exception as e:                           # bad JSON/TOML, a missing key, an empty list: this jar's problem, never a crash
         meta.problem = f"{use} is unreadable ({e})"
+        meta.unsure = use in YAML_KINDS
         return meta
     if depth < MAX_DEPTH:
-        paths = [p for p in nested_paths if p in names]
+        paths = list(dict.fromkeys(p for p in nested_paths if p in names))      # one entry per jar, even if the file lists it twice
         if use in ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"):
             paths += [n for n in names if n.startswith("META-INF/jarjar/") and n.endswith(".jar") and n not in paths]
         for p in paths[:MAX_JARS]:
@@ -179,6 +206,8 @@ def _manifest_version(z):
 def _forge(text, meta, z):
     d = tomllib.loads(text)
     mods = d.get("mods") or []
+    if not isinstance(mods, list) or not mods or not isinstance(mods[0], dict):
+        raise ValueError("it declares no [[mods]] entry")
     first = mods[0]
     meta.id, meta.name = str(first["modId"]), str(first.get("displayName") or "")
     meta.description = str(first.get("description") or "")
@@ -227,7 +256,13 @@ def _block(rows, i, indent):
         if not sep:
             continue
         key, rest = key.strip().strip("'\""), rest.strip()
-        if rest:
+        if rest and re.fullmatch(r"[|>][+-]?\d?", rest):     # a block scalar: the lines indented below the key are its text
+            lines = []
+            while i < len(rows) and rows[i][0] > indent:
+                lines.append(rows[i][1])
+                i += 1
+            out[key] = " ".join(lines)
+        elif rest:
             out[key] = _scalar(rest)
         elif i < len(rows) and (rows[i][0] > indent or (rows[i][0] == indent and rows[i][1].startswith("- "))):
             out[key], i = _block(rows, i, rows[i][0])

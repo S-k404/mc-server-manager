@@ -8,10 +8,11 @@ import os
 import time
 
 from . import core
+from .atomic import write_atomic
 
 MAX_BYTES = 1_000_000
 KEEP = 1500
-KINDS = ("start", "stop", "restart", "kill", "backup", "crash", "join", "leave", "alert", "vpn", "info")
+KINDS = ("start", "stop", "restart", "kill", "backup", "crash", "join", "leave", "alert", "vpn", "info", "agent_change")
 
 
 def path():
@@ -34,9 +35,7 @@ def add(server, kind, text, when=None):
 def _trim(p):
     try:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP:]
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
+        write_atomic(p, "\n".join(lines) + "\n")
     except OSError:
         pass
 

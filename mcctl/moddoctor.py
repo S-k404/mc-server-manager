@@ -17,12 +17,24 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import events, modmeta, mods, vpn
-from .core import Fail, download, info, ok, warn
+from .core import Fail, download, info, ok, safe_filename, warn
 from .game import tail_text
 
 # ids that name the game or the loader, not a mod you could install
 PLATFORM = {"minecraft", "java", "fabricloader", "fabric-loader", "quilt_loader", "quilt-loader", "forge", "neoforge",
             "javafml", "lowcodefml", "mclanguage", "paper", "bukkit", "spigot"}
+
+LOADER_IDS = {
+    "fabric": ("fabricloader", "fabric-loader"),
+    "quilt": ("quilt_loader", "quilt-loader"),
+    "neoforge": ("neoforge",),
+    "forge": ("forge",),
+}
+
+# packages that belong to Java, Minecraft or the loader itself (never blamed as a crashing mod)
+SYSTEM_PACKAGES = ("java.", "javax.", "sun.", "jdk.", "net.minecraft.", "net.fabricmc.", "com.mojang.",
+                   "io.netty.", "org.spongepowered.", "cpw.mods.", "net.minecraftforge.", "net.neoforged.",
+                   "org.bukkit.", "io.papermc.", "org.slf4j.", "org.apache.", "com.google.", "it.unimi.")
 
 # libraries the loader itself ships: Fabric Loader 0.15+ (and Quilt) carry MixinExtras, so a mod that requires it is not missing it
 # unless the loader is older (a mod's jar that provides it is still checked normally). Not so on Forge, where it is a separate mod.
@@ -108,6 +120,9 @@ def _duplicates(s, metas):
 
 def _one_jar(s, m, provided, lock):
     name = s.name
+    if m.problem and m.unsure:
+        return [Finding("unread", "warn", m.file, f"mc couldn't read the plugin information of {m.file} ({m.problem}); that can be mc's "
+                        "limit and not the plugin's fault.", ("If the server starts and the plugin works, ignore this.",))]
     if m.problem:
         what = "is not a valid jar" if not m.kind else "has broken mod information"
         return [Finding("corrupt", "error", m.file, f"{m.file} {what}: {m.problem}.",
@@ -126,12 +141,18 @@ def _one_jar(s, m, provided, lock):
     updatable = lock.get(m.file) is not None and not lock[m.file].pinned
     own = m.ids()
     source = "Hangar or SpigotMC" if s.loader == "paper" else "CurseForge"
-    for need in m.needs:
+    loader_ids = LOADER_IDS.get(s.loader, ())
+    for need in active_needs(s, m):
         if not need.required or need.id in own:
             continue
         if need.id in ("minecraft", "java"):
             have = s.version if need.id == "minecraft" else str(s.inst.java_major)
             if modmeta.satisfies(have, need.range, need.style) is False:
+                out.append(_platform(s, m, need, have, updatable))
+            continue
+        if need.id in loader_ids:
+            have = s.inst.loader_version
+            if have and modmeta.satisfies(have, need.range, need.style) is False:
                 out.append(_platform(s, m, need, have, updatable))
             continue
         if need.id in PLATFORM:
@@ -264,12 +285,36 @@ def _voicechat(s, m):
     return out
 
 
+def active_needs(s, m):
+    """Dependencies declared by `m` plus any bundled sub-jar whose own Minecraft constraint matches `s.version`."""
+    needs = list(m.needs)
+    seen = {(n.id, n.range) for n in needs}
+    has_mc = any(n.id == "minecraft" for n in m.needs)
+    for child in m.nested:
+        mc_needs = [n for n in child.needs if n.id == "minecraft"]
+        if mc_needs and all(modmeta.satisfies(s.version, n.range, n.style) is False for n in mc_needs):
+            continue
+        for n in child.needs:
+            if n.id == "minecraft" and has_mc:
+                continue
+            if (n.id, n.range) not in seen:
+                seen.add((n.id, n.range))
+                needs.append(n)
+    return needs
+
+
 def _platform(s, m, need, have, updatable):
     name = s.name
     if need.id == "java":
         return Finding("java", "error", m.file, f"{m.title} needs Java {need.range}; this server runs Java {have}.",
                        (f"Install an older build of {m.title} that supports Java {have}, or remove it: "
                         f"mc -s {name} mods remove {m.file}",), need=need.id)
+    if need.id in LOADER_IDS.get(s.loader, ()):
+        return Finding("loader_version", "error", m.file,
+                       f"{m.title} needs {s.loader_info.label} {need.range}; this server runs {have}.",
+                       (f"Upgrade {s.loader_info.label}: mc -s {name} upgrade {s.version} --yes",
+                        f"Or remove it: mc -s {name} mods remove {m.file}"),
+                       need=need.id)
     steps = ((f"Get a build made for {have}: mc -s {name} mods update",) if updatable else
              (f"Download a build of {m.title} made for Minecraft {have}, then: mc -s {name} mods remove {m.file} "
               f"and mc -s {name} mods add-jar <file>",)) + (f"Or remove it: mc -s {name} mods remove {m.file}",)
@@ -281,6 +326,8 @@ def _platform(s, m, need, have, updatable):
 FABRIC_SOLUTION = re.compile(r"A potential solution has been determined[^\n]*\n(.*?)(?:\n\s*\n|More details|\Z)", re.S)
 FABRIC_MISSING = re.compile(r"[Mm]od '([^']+)' \(([^)]+)\) \S+ requires .*? of (?:mod )?(?:'[^']*' \()?"
                             r"([A-Za-z0-9_.\-]+)\)?, which is missing")
+FABRIC_WRONG = re.compile(r"[Mm]od '([^']+)' \(([^)]+)\) \S+ requires (?:any version |version )?(.+?) of "
+                          r"(?:mod )?(?:'[^']*' \()?([A-Za-z0-9_.\-]+)\)?, but only the wrong version is present: ([^!\n]+)")
 FORGE_DEP = re.compile(r"Mod ID: '([^']+)', Requested by: '([^']+)', Expected range: '([^']*)', "
                        r"Actual version: '([^']*)'")
 BUKKIT_MISSING = re.compile(r"Unknown/missing dependency plugins: \[([^\]]+)\]\. Please download and install "
@@ -291,6 +338,8 @@ JAVA_CLASS = re.compile(r"UnsupportedClassVersionError: ([\w/.$]+) has been comp
                         r"Runtime \(class file version (\d+)\.\d+\), this version of the Java Runtime only recognizes "
                         r"class file versions up to (\d+)")
 MIXIN = re.compile(r"^.*Mixin apply for mod (\S+) failed.*$", re.M)
+STACK_FRAME = re.compile(r"^\s*at (?:[a-zA-Z0-9_.\-]+//)?([a-zA-Z0-9_.$]+)\.[A-Za-z0-9_$<>]+\(", re.M)
+CRASH_HINT = re.compile(r"(?:Description: Exception|Encountered an unexpected exception|This crash report has been saved)")
 
 
 def _log_text(s):
@@ -319,6 +368,27 @@ def _owner(s, entry):
     return ""
 
 
+def crash_culprit(s, text):
+    """Find (jar_filename, exception_line) for the mod whose class appears at the top of a crash stack trace, or (None, '')."""
+    if not text or not s.mods_dir.is_dir() or not CRASH_HINT.search(text):
+        return None, ""
+    exc_line = ""
+    for ln in text.splitlines():
+        if re.match(r"^[a-zA-Z0-9_.$]+(?:Exception|Error)\b", ln.strip()):
+            exc_line = ln.strip()[:120]
+            break
+    seen = set()
+    for m in STACK_FRAME.finditer(text):
+        cls = m.group(1)
+        if cls in seen or cls.startswith(SYSTEM_PACKAGES):
+            continue
+        seen.add(cls)
+        jar = _owner(s, cls.split("$", 1)[0])
+        if jar:
+            return jar, exc_line
+    return None, ""
+
+
 def diagnose(s):
     """What the last server log (and crash report) complains about, as findings."""
     if not s.loader_info.content:
@@ -327,9 +397,12 @@ def diagnose(s):
     if not text:
         return []
     name = s.name
-    by_id = {m.id: m.file for m in scan(s) if m.id}
+    metas = scan(s)
+    by_id = {id_: m.file for m in metas for id_ in m.ids()}
+    meta_by_file = {m.file: m for m in metas}
     updatable = {f for f, e in _lock(s).items() if not e.pinned}
     jar_of = lambda ident: by_id.get(ident.lower()) or by_id.get(ident) or ident
+    loader_ids = LOADER_IDS.get(s.loader, ())
     out = []
 
     def missing(requester, need_id, rng="*", have="[MISSING]"):
@@ -345,6 +418,29 @@ def diagnose(s):
 
     for m in FABRIC_MISSING.finditer(text):
         missing(m.group(2), m.group(3))
+    for m in FABRIC_WRONG.finditer(text):
+        requester, rng, need_id, actual = m.group(2), m.group(3).strip(), m.group(4), m.group(5).strip()
+        jar = jar_of(requester)
+        if need_id == "minecraft":
+            meta = meta_by_file.get(jar)
+            mc_req = next((n for n in (meta.needs if meta else ()) if n.id == "minecraft"), None)
+            if mc_req and modmeta.satisfies(s.version, mc_req.range, mc_req.style) is True:
+                continue                        # nested variant of a multi-version jar when a sibling dependency was missing
+            out.append(Finding("game", "error", jar, f"{requester} needs Minecraft {rng}, but {actual} is installed.",
+                               (f"Update it: mc -s {name} mods update",) if jar in updatable else
+                               (f"Remove it: mc -s {name} mods remove {jar}",),
+                               ("update",) if jar in updatable else (), need_id, "log"))
+        elif need_id in loader_ids:
+            out.append(Finding("loader_version", "error", jar,
+                               f"{requester} needs {s.loader_info.label} {rng}, but {actual} is installed.",
+                               (f"Upgrade {s.loader_info.label}: mc -s {name} upgrade {s.version} --yes",
+                                f"Or remove it: mc -s {name} mods remove {jar}"),
+                               need=need_id, source="log"))
+        else:
+            out.append(Finding("version", "error", jar,
+                               f"{requester} needs {need_id} ({rng}), but version {actual} is installed.",
+                               (f"Update it: mc -s {name} mods update",),
+                               ("update",) if jar in updatable else (), need_id, "log"))
     for m in FORGE_DEP.finditer(text):
         missing(m.group(2), m.group(1), m.group(3), m.group(4))
     for m in BUKKIT_MISSING.finditer(text):
@@ -381,6 +477,13 @@ def diagnose(s):
                            "Minecraft version, or another mod changes the same code.",
                            (f"Update it: mc -s {name} mods update", f"If it still fails: mc -s {name} mods remove {jar}"),
                            ("update",) if jar in updatable else (), m.group(1), "log"))
+    culprit, exc_line = crash_culprit(s, text)
+    if culprit and not any(f.level == "error" and f.mod == culprit for f in out):
+        detail = f" ({exc_line})" if exc_line else ""
+        out.append(Finding("crash", "error", culprit, f"{culprit} crashed the server{detail}.",
+                           (f"Switch it off to test: mc -s {name} mods disable {culprit}",
+                            f"Or undo the last mod change: mc -s {name} mods rollback"),
+                           need=culprit, source="log"))
     return out
 
 
@@ -433,7 +536,7 @@ def install_needed(s, dep_id):
         if not v:
             continue
         f = mods.primary_file(v)
-        dest = s.mods_dir / f["filename"]
+        dest = s.mods_dir / safe_filename(f["filename"], "mod file name")
         if dest.exists():
             continue
         with tempfile.TemporaryDirectory(prefix="mc-dep-") as tmp:
@@ -444,15 +547,43 @@ def install_needed(s, dep_id):
             shutil.move(str(got), dest)
         ok(f"Installed {f['filename']} (provides {dep_id})")
         return f["filename"]
+    from . import curseforge
+    if curseforge.is_configured():
+        for guess in _candidates(s, dep_id):
+            cf_mod = curseforge.get_mod(guess)
+            if not cf_mod:
+                continue
+            cf_file = curseforge.latest_compatible_file(cf_mod["id"], s.version, s.loader)
+            if not cf_file or not cf_file.get("downloadUrl"):
+                continue
+            dest = s.mods_dir / safe_filename(cf_file["fileName"], "CurseForge mod file name")
+            if dest.exists():
+                continue
+            with tempfile.TemporaryDirectory(prefix="mc-dep-cf-") as tmp:
+                sha1 = curseforge.file_sha1(cf_file)
+                got = download(cf_file["downloadUrl"], Path(tmp) / cf_file["fileName"], sha1)
+                if dep_id not in modmeta.inspect(got, s.loader_info.markers).ids():
+                    continue
+                s.mods_dir.mkdir(exist_ok=True)
+                shutil.move(str(got), dest)
+            ok(f"Installed {cf_file['fileName']} from CurseForge (provides {dep_id})")
+            return cf_file["fileName"]
     return None
 
 
 def move_aside(s, filename, why):
-    """Take a jar out of mods/ without deleting it; returns where it went."""
+    """Take a jar out of mods/ without deleting it; returns where it went, or None when the jar was not there any more."""
+    src = s.mods_dir / Path(filename).name
+    if not src.is_file():
+        return None
     dest_dir = s.backups_dir / "mods-removed"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{Path(filename).name}"
-    shutil.move(str(s.mods_dir / Path(filename).name), dest)
+    stem = f"{time.strftime('%Y%m%d-%H%M%S')}-{src.name}"
+    dest, n = dest_dir / stem, 1
+    while dest.exists():                                  # two jars of one name in one second must not overwrite each other
+        n += 1
+        dest = dest_dir / f"{n}-{stem}"
+    shutil.move(str(src), dest)
     events.add(s.name, "info", f"moved {filename} out of {s.mods_dir.name}/ ({why})")
     return dest
 
@@ -468,6 +599,9 @@ def _run(s, action, why, done):
             done.append(f"installed {got} (needed: {action[1]})")
         elif action[0] == "aside":
             dest = move_aside(s, action[1], why)
+            if dest is None:
+                info(f"  {action[1]} is already gone")
+                return False
             info(f"  moved {action[1]} aside: {dest}")
             done.append(f"moved {action[1]} aside (kept in {dest.parent})")
         else:
@@ -492,6 +626,8 @@ def fix(s):
     s.require_stopped("fix mods")
     found = collect(s)
     from_log = [f for f in found if f.source == "log"]
+    if any(f.action for f in found):
+        mods.snapshot(s, "before mods doctor --fix")
     done, tried, worked = [], set(), set()
     for _ in range(MAX_ROUNDS):
         todo = {}
@@ -518,6 +654,24 @@ def fix(s):
     keys = {key(f) for f in left}
     left += [f for f in from_log if key(f) not in keys and f.action not in worked]
     return done, left
+
+
+def fix_now(s, warn_seconds=30, sleep=time.sleep):
+    """`fix` for a server that is RUNNING: warn the players, stop it, fix, start it again (it comes back even if the fix found nothing or
+    failed). Returns (what was done, findings still open) like `fix`."""
+    from . import servers
+    s.refuse_if_mcserve()               # before the players are warned about a restart mc isn't allowed to do
+    was_up = s.up()
+    if was_up:
+        if s.accepting():
+            s.run(f"say Fixing mods: the server restarts in {int(warn_seconds)} seconds.")
+            sleep(warn_seconds)
+        servers.stop(s)
+    try:
+        return fix(s)
+    finally:
+        if was_up:
+            servers.start(s)
 
 
 # ---------- showing ----------

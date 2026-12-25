@@ -4,14 +4,16 @@ import sys
 from typing import List, Optional
 
 import typer
+import typer.core
 from rich.console import Console
 from rich.markup import escape
+from rich.progress import ProgressColumn
 from rich.table import Table
 from rich.text import Text
 
-from . import alerts, backups, cat, errlog, resourcepack, share as sharing, support, container, core, countdown, datapacks, events, game, llm, loaders, metrics, modconfig, moddoctor, modmeta, modnotes, mods, network, platform, players, provision, repair, servers, settings_schema, voice, vpn
+from . import admin_actions, alerts, backups, cat, chat, curseforge, errlog, health, worlds, resourcepack, share as sharing, support, container, core, countdown, datapacks, events, game, llm, loaders, metrics, modconfig, moddoctor, modmeta, modnotes, moderation, mods, network, platform, players, pregen, provision, repair, servers, settings_schema, tune, voice, vpn
 from . import speedtest as speed
-from .core import TMUX, Fail, all_servers, default_server_name, die, get_server
+from .core import TMUX, Fail, all_servers, default_server_name, die, get_server, session_names
 from .resources import Sampler, fmt_uptime
 
 console = Console(highlight=False)
@@ -19,19 +21,180 @@ console = Console(highlight=False)
 GOOD = "[green]" + escape("[ok]") + "[/]"
 FAIL = "[red]" + escape("[x]") + "[/]"
 OK, BAD = escape("[ok]"), escape("[x]")
-# `[ok]` and `[x]` would be read as Rich markup tags and vanish: escape them
-GOOD = "[green]" + escape("[ok]") + "[/]"
-FAIL = "[red]" + escape("[x]") + "[/]"
-OK, BAD = escape("[ok]"), escape("[x]")
 STATE = {"target": None}
 
 
+class CircleProgressColumn(ProgressColumn):
+    """Circular progress indicator (Unicode escapes for ASCII compliance): \u25cb \u25d4 \u25d1 \u25d5 \u25cf."""
+    CIRCLES = ("\u25cb", "\u25d4", "\u25d1", "\u25d5", "\u25cf")
+
+    def render(self, task) -> Text:
+        if task.total is None:
+            frames = ("\u25d0", "\u25d3", "\u25d1", "\u25d2")
+            frame = frames[int((task.completed or 0) * 4) % len(frames)]
+            return Text(f"{frame} ", style="bold cyan")
+        pct = max(0.0, min(100.0, task.percentage or 0.0))
+        idx = min(len(self.CIRCLES) - 1, int(pct / 100 * (len(self.CIRCLES) - 1)))
+        color = "green" if pct >= 100 else ("cyan" if pct >= 50 else "bright_blue")
+        return Text(f"{self.CIRCLES[idx]} ", style=f"bold {color}")
+
+
+def circle_status(msg: str):
+    """Animated circular progress spinner for interactive command execution."""
+    return console.status(f"[bold cyan]{msg}[/]", spinner="circleQuarters", spinner_style="bold cyan")
+
+
 class RichReporter(core.Reporter):
-    def ok(self, msg): console.print(f"{GOOD} {msg}")
-    def warn(self, msg): console.print(f"[yellow]![/] {msg}")
-    def info(self, msg): console.print(msg, markup=False)
-    def heading(self, msg): console.print(f"[bold cyan]{msg}[/]")
-    def progress(self, msg): console.print(msg, end="", markup=False)
+    # messages are plain text (jar names have [brackets], error texts quote things): only the mark in front is markup
+    def __init__(self):
+        self._progress = None
+        self._task_id = None
+        self._batch = False
+
+    def _stop_progress(self):
+        if self._progress is not None:
+            try:
+                self._progress.stop()
+            except Exception:
+                pass
+            self._progress = None
+            self._task_id = None
+            self._batch = False
+
+    def ok(self, msg):
+        if self._batch and self._progress is not None:
+            self._progress.console.print(f"{GOOD} {escape(str(msg))}")
+        else:
+            self._stop_progress()
+            console.print(f"{GOOD} {escape(str(msg))}")
+
+    def warn(self, msg):
+        if self._batch and self._progress is not None:
+            self._progress.console.print(f"[yellow]![/] {escape(str(msg))}")
+        else:
+            self._stop_progress()
+            console.print(f"[yellow]![/] {escape(str(msg))}")
+
+    def info(self, msg):
+        if self._batch and self._progress is not None:
+            self._progress.console.print(msg, markup=False)
+        else:
+            self._stop_progress()
+            console.print(msg, markup=False)
+
+    def heading(self, msg):
+        if self._batch and self._progress is not None:
+            self._progress.console.print(f"[bold cyan]{escape(str(msg))}[/]")
+        else:
+            self._stop_progress()
+            console.print(f"[bold cyan]{escape(str(msg))}[/]")
+
+    def progress(self, msg):
+        if self._batch and self._progress is not None and self._task_id is not None:
+            smsg = str(msg).strip()
+            if smsg == ".":
+                self._progress.refresh()
+            elif smsg:
+                self._progress.update(self._task_id, status=smsg)
+                self._progress.refresh()
+            return
+        self._stop_progress()
+        console.print(msg, end="", markup=False)
+        try:
+            if hasattr(console.file, "flush"):
+                console.file.flush()
+        except Exception:
+            pass
+
+    def batch_start(self, description: str, total: int, status: str = ""):
+        if not console.is_terminal:
+            return None
+        self._stop_progress()
+        from rich.progress import (
+            BarColumn,
+            Progress,
+            SpinnerColumn,
+            TextColumn,
+        )
+        self._progress = Progress(
+            SpinnerColumn("circleQuarters", style="bold cyan"),
+            CircleProgressColumn(),
+            TextColumn("[bold cyan]{task.description}[/]"),
+            BarColumn(bar_width=25, complete_style="bold cyan", finished_style="bold green"),
+            TextColumn("[bold cyan]{task.completed:.0f}/{task.total:.0f}[/]"),
+            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            TextColumn("[dim]- {task.fields[status]}[/]"),
+            console=console,
+            transient=False,
+        )
+        self._progress.start()
+        self._batch = True
+        self._task_id = self._progress.add_task(description, total=total, status=status)
+        return self._progress
+
+    def batch_update(self, completed: Optional[int] = None, advance: Optional[int] = None, total: Optional[int] = None, status: Optional[str] = None):
+        if self._progress is not None and self._task_id is not None:
+            kw = {}
+            if completed is not None:
+                kw["completed"] = completed
+            if advance is not None:
+                kw["advance"] = advance
+            if total is not None:
+                kw["total"] = total
+            if status is not None:
+                kw["status"] = status
+            self._progress.update(self._task_id, **kw)
+            self._progress.refresh()
+
+    def batch_print(self, renderable):
+        if self._batch and self._progress is not None:
+            self._progress.console.print(renderable)
+        else:
+            console.print(renderable)
+
+    def batch_finish(self, status: str = "Done"):
+        if self._progress is not None and self._task_id is not None:
+            self._progress.update(self._task_id, status=status)
+            self._progress.refresh()
+            self._progress.stop()
+            self._progress = None
+            self._task_id = None
+            self._batch = False
+
+    def download_start(self, name, total=None):
+        if not console.is_terminal:
+            return
+        if self._progress is None:
+            from rich.progress import (
+                BarColumn,
+                DownloadColumn,
+                Progress,
+                SpinnerColumn,
+                TextColumn,
+                TimeRemainingColumn,
+                TransferSpeedColumn,
+            )
+            self._progress = Progress(
+                SpinnerColumn("circleQuarters", style="bold cyan"),
+                CircleProgressColumn(),
+                TextColumn("[bold cyan]{task.description}[/]"),
+                BarColumn(bar_width=25, complete_style="bold cyan", finished_style="bold green"),
+                "[progress.percentage]{task.percentage:>3.0f}%",
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                TimeRemainingColumn(),
+                console=console,
+                transient=True,
+            )
+            self._progress.start()
+        self._task_id = self._progress.add_task(f"{name}", total=total)
+
+    def download_progress(self, name, got, total=None):
+        if self._progress is not None and self._task_id is not None:
+            self._progress.update(self._task_id, completed=got, total=total)
+
+    def download_finish(self, name):
+        self._stop_progress()
 
 
 core.set_reporter(RichReporter())
@@ -39,6 +202,97 @@ core.set_reporter(RichReporter())
 
 def complete_servers(incomplete: str):
     return [s.name for s in all_servers() if s.name.startswith(incomplete)] + (["all"] if "all".startswith(incomplete) else [])
+
+
+def completer(fn):
+    """A shell-completion function that answers fast and can never fail: it returns what `fn()` lists that starts with what was typed,
+    or nothing at all if anything goes wrong (a missing server, a broken file). It reads files only; it never starts a server."""
+    def complete(incomplete: str):
+        try:
+            return sorted({x for x in fn() if x.lower().startswith(incomplete.lower())})[:200]
+        except Exception:                              # noqa: BLE001 - a Tab press must never print a traceback
+            return []
+    return complete
+
+
+def _completion_servers():
+    """The server(s) a completion is about: MC_SERVER, else the default one, else every server."""
+    name = os.environ.get("MC_SERVER") or default_server_name()
+    chosen = [s for s in all_servers() if s.name == name]
+    return chosen or all_servers()
+
+
+@completer
+def complete_players():
+    return [n for s in _completion_servers() for n in players.known_names(s).values()]
+
+
+@completer
+def complete_backups():
+    return [p.name for s in _completion_servers() for p in backups.list_backups(s)]
+
+
+@completer
+def complete_mods():
+    out = []
+    for s in _completion_servers():
+        entries, manual = mods.read_lock(s)
+        out += [e.slug for e in entries.values()] + [m.removesuffix(".jar") for m in manual]
+    return out
+
+
+@completer
+def complete_actions():
+    return list(admin_actions.BY_KEY)
+
+
+@completer
+def complete_disabled_mods():
+    return [f.removesuffix(".jar.disabled") for s in _completion_servers() for f in mods.disabled_files(s)]
+
+
+@completer
+def complete_datapacks():
+    return [d["name"] for s in _completion_servers() for d in datapacks.installed(s)]
+
+
+@completer
+def complete_settings():
+    return list(settings_schema.BY_KEY)
+
+
+@completer
+def complete_remotes():
+    from . import remote
+    return list(remote.load())
+
+
+@completer
+def complete_commands():
+    import typer.main
+    root = typer.main.get_command(app)
+    return [name for name, c in root.commands.items() if not getattr(c, "hidden", False)]
+
+
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def pick_one(title, items, describe=str, otherwise="Give it as an argument."):
+    """Choose one of `items` from a numbered list. Only in an interactive terminal: in a pipe or a script nobody can answer, so it
+    stops with `otherwise` (today's behaviour) instead of waiting forever."""
+    items = list(items)
+    if not interactive():
+        die(otherwise)
+    if not items:
+        die(f"There is nothing to choose from. {otherwise}")
+    console.print(Text(title), style="bold cyan")
+    for i, item in enumerate(items, 1):
+        console.print(Text(f"{i:>3}. {describe(item)}"), soft_wrap=True)
+    n = typer.prompt("Which one (number)", type=int)
+    if not 1 <= n <= len(items):
+        die("That number isn't in the list.")
+    return items[n - 1]
 
 
 app = typer.Typer(add_completion=True, no_args_is_help=False, rich_markup_mode="rich",
@@ -55,10 +309,10 @@ def main(ctx: typer.Context,
     if ctx.invoked_subcommand is None:
         dash()
     elif ctx.invoked_subcommand in CAT_AFTER:
-        ctx.call_on_close(lambda: cat.maybe(console))
+        ctx.call_on_close(lambda: cat.maybe(console, ctx.invoked_subcommand))
 
 
-CAT_AFTER = {"game", "servers", "ls", "start", "stop", "restart", "up", "down", "status", "backup", "vpn", "doctor"}
+CAT_AFTER = set(cat.COMMAND_MOODS)         # the commands that sometimes end with a cat, and (cat.py) what that cat feels
 
 
 # ---------- target resolution ----------
@@ -104,17 +358,19 @@ def servers_cmd(names: bool = typer.Option(False, "--names", hidden=True)):
     if not all_:
         return console.print("No servers yet. Create one: [bold]mc create[/]")
     default = default_server_name()
+    sessions = session_names()
     t = Table(box=None, header_style="bold cyan", pad_edge=False)
     for col in ("", "NAME", "VERSION", "PORT", "RAM", "STATE", "PLAYERS"):
         t.add_column(col)
     for s in all_:
-        st = s.state()
+        st = s.state(sessions=sessions)
         count = "-"
         if st == "running":
             count = str(len(players.online(s)))
         t.add_row("[cyan]*[/]" if s.name == default else "", s.name + (" [dim](docker)[/]" if s.docker else ""),
                   s.label, str(s.port),
-                  f"{s.inst.ram_gb}G", state_text(st), count)
+                  f"{s.inst.ram_gb}G", state_text(st) + (" [dim]managed by mcserve[/]" if s.owner(sessions) == "mcserve" else ""),
+                  count)
     console.print(t)
     if len(all_) > 1:
         console.print("\n[dim]* = default. Change with `mc use <name>`, or add -s <name> to any command.[/]")
@@ -124,8 +380,10 @@ app.command("ls", hidden=True)(servers_cmd)
 
 
 @app.command()
-def use(name: str = typer.Argument(..., autocompletion=complete_servers)):
+def use(name: Optional[str] = typer.Argument(None, autocompletion=complete_servers)):
     """Pick the default server."""
+    if name is None:
+        name = pick_one("Servers", all_servers(), lambda s: f"{s.name}  ({s.label}, {s.state()})", "Give a server name: mc use NAME").name
     servers.use(name)
 
 
@@ -152,7 +410,8 @@ def create(name: Optional[str] = typer.Argument(None),
         if name is None:
             name = typer.prompt("Name for the modpack server")
         from . import upgrade
-        s = upgrade.create_from_mrpack(name, mrpack, port, ram if ram != 4 else None, bool(offline))
+        with circle_status(f"Building server '{name}' from modpack '{mrpack}'..."):
+            s = upgrade.create_from_mrpack(name, mrpack, port, ram if ram != 4 else None, bool(offline))
         console.print(f"  Start it: [bold]mc -s {s.name} start[/]")
         return
     if name is None:
@@ -186,8 +445,13 @@ def versions(snapshots: bool = typer.Option(False, "--snapshots", help="Include 
     """Minecraft versions you can create a server on (newest first), with the loaders that support each."""
     if loader and loader not in loaders.KEYS:
         raise typer.BadParameter(f"loader must be one of: {', '.join(loaders.KEYS)}")
-    sup = provision.supported_versions(loader) if loader else None
-    shown = [v for v in provision.release_versions(snapshots) if sup is None or v in sup][:count]
+    if console.is_terminal:
+        with circle_status("Fetching Minecraft versions..."):
+            sup = provision.supported_versions(loader) if loader else None
+            shown = [v for v in provision.release_versions(snapshots) if sup is None or v in sup][:count]
+    else:
+        sup = provision.supported_versions(loader) if loader else None
+        shown = [v for v in provision.release_versions(snapshots) if sup is None or v in sup][:count]
     t = Table(box=None, header_style="bold cyan")
     t.add_column("VERSION")
     t.add_column("LOADERS")
@@ -222,7 +486,11 @@ def rename(new: str = typer.Argument(..., help="New server name (lowercase lette
 def clone(source: str = typer.Argument(..., autocompletion=complete_servers), new: str = typer.Argument(...),
           port: Optional[int] = None, with_world: bool = typer.Option(False, "--with-world")):
     """Copy a server's mods and settings into a new server."""
-    servers.clone(source, new, port, with_world)
+    if console.is_terminal:
+        with circle_status(f"Cloning '{source}' to '{new}'..."):
+            servers.clone(source, new, port, with_world)
+    else:
+        servers.clone(source, new, port, with_world)
 
 
 @app.command()
@@ -231,7 +499,11 @@ def delete(name: str = typer.Argument(..., autocompletion=complete_servers),
     """Move a server into backups/ (never erased)."""
     if not yes:
         typer.confirm(f"Move '{name}' and its world into backups/?", abort=True)
-    servers.delete(name)
+    if console.is_terminal:
+        with circle_status(f"Moving '{name}' to backups..."):
+            servers.delete(name)
+    else:
+        servers.delete(name)
 
 
 # ---------- run ----------
@@ -245,34 +517,166 @@ def pick(which):
         STATE["target"] = which
 
 
+def skip_mcserve(chosen):
+    """A command run on several servers (mc stop all, mc down...) leaves out the worlds mcserve runs, with a note, instead of failing
+    on them. One server asked for by name still gets the refusal from servers.start/stop/kill."""
+    if len(chosen) < 2:
+        return chosen
+    keep = []
+    for s in chosen:
+        if s.owner() == "mcserve":
+            console.print(f"[dim]Skipped '{s.name}': it is running under mcserve; stop it from the mcserve portal.[/]")
+        else:
+            keep.append(s)
+    return keep
+
+
+def start_each(chosen, **kw):
+    """Start every server in `chosen`; one that won't start doesn't keep the others from starting. Returns the failures as sentences."""
+    failed = []
+    chosen = skip_mcserve(chosen)
+    n = len(chosen)
+    use_progress = console.is_terminal and (n > 1 or (n == 1 and not chosen[0].up()))
+    reporter = core._reporter
+
+    if use_progress and hasattr(reporter, "batch_start"):
+        desc = "Starting servers" if n > 1 else f"Starting '{chosen[0].name}'"
+        init_status = f"Starting '{chosen[0].name}'..."
+        reporter.batch_start(desc, total=n, status=init_status)
+        try:
+            for i, s in enumerate(chosen):
+                next_desc = f"Starting '{chosen[i + 1].name}'..." if i + 1 < n else "Finalizing..."
+                reporter.batch_update(status=f"Starting '{s.name}'...")
+                try:
+                    servers.start(s, **kw)
+                except Fail as e:
+                    failed.append(f"{s.name}: {e}")
+                    reporter.batch_print(Text("[x] " + failed[-1], style="red"))
+                reporter.batch_update(completed=i + 1, status=next_desc)
+        finally:
+            end_status = "All servers started." if not failed else "Started with errors."
+            reporter.batch_finish(status=end_status)
+        return failed
+
+    for i, s in enumerate(chosen):
+        if i:
+            console.print()
+        try:
+            servers.start(s, **kw)
+        except Fail as e:
+            failed.append(f"{s.name}: {e}")
+            console.print(Text("[x] " + failed[-1], style="red"))
+    return failed
+
+
 @app.command()
-def start(which: Optional[str] = which_arg()):
+def start(which: Optional[str] = which_arg(),
+          force_mods: bool = typer.Option(False, "--force-mods", help="Start even if mod doctor finds blocking mod problems.")):
     """Start the server (several can run at once): mc start, mc start all."""
     pick(which)
-    each(servers.start)
-    if len(targets(True)) == 1:
+    chosen = targets(True)
+    kw = {"force_mods": True} if force_mods else {}
+    failed = start_each(chosen, **kw)
+    if len(chosen) == 1 and not failed:
         info()
+    if failed:
+        die("Not everything started. " + " | ".join(failed))
+
+
+def stop_each(chosen, **kw):
+    """Stop every server in `chosen`; one that won't stop doesn't keep the others running. Returns the failures as sentences."""
+    failed = []
+    chosen = skip_mcserve(chosen)
+    if not kw.get("force"):
+        kw.pop("force", None)                      # only said when asked for: servers.stop(s) stays the call it always was
+
+    n = len(chosen)
+    use_progress = console.is_terminal and (n > 1 or (n == 1 and chosen[0].up()))
+    reporter = core._reporter
+
+    if use_progress and hasattr(reporter, "batch_start"):
+        desc = "Stopping servers" if n > 1 else f"Stopping '{chosen[0].name}'"
+        init_status = f"Stopping '{chosen[0].name}'..."
+        reporter.batch_start(desc, total=n, status=init_status)
+        try:
+            for i, s in enumerate(chosen):
+                next_desc = f"Stopping '{chosen[i + 1].name}'..." if i + 1 < n else "Finalizing..."
+                reporter.batch_update(status=f"Stopping '{s.name}'...")
+                try:
+                    servers.stop(s, **kw)
+                except Fail as e:
+                    failed.append(f"{s.name}: {e}")
+                    reporter.batch_print(Text("[x] " + failed[-1], style="red"))
+                reporter.batch_update(completed=i + 1, status=next_desc)
+        finally:
+            end_status = "All servers stopped." if not failed else "Stopped with errors."
+            reporter.batch_finish(status=end_status)
+        return failed
+
+    for i, s in enumerate(chosen):
+        if i:
+            console.print()
+        try:
+            servers.stop(s, **kw)
+        except Fail as e:
+            failed.append(f"{s.name}: {e}")
+            console.print(Text("[x] " + failed[-1], style="red"))
+    return failed
+
+
+FORCE_HELP = "If a server has not stopped after 2 minutes, force-stop it instead of giving up."
 
 
 @app.command()
 def stop(which: Optional[str] = which_arg(),
          no_backup: bool = typer.Option(False, "--no-backup", help="Skip the auto-backup."),
+         force: bool = typer.Option(False, "--force", "-f", help=FORCE_HELP),
          in_: Optional[str] = typer.Option(None, "--in", help="Warn players and stop after a delay: 30s, 5m, 1h.")):
-    """Stop and save: mc stop, mc stop all. A server that won't stop doesn't keep the others running."""
+    """Stop and save: mc stop, mc stop all. One that won't stop doesn't keep the others running; add --force to kill it after 2 minutes."""
     pick(which)
     if in_:
         return each(lambda s: countdown.schedule(s, "stop", in_))
+    failed = stop_each(targets(True), backup=False if no_backup else None, force=force)
+    if failed:
+        die("Not everything stopped. " + " | ".join(failed))
+
+
+def restart_each(chosen):
+    """Restart every server in `chosen`; one that won't restart doesn't keep the others from restarting. Returns the failures as sentences."""
     failed = []
-    for i, s in enumerate(targets(True)):
+    chosen = skip_mcserve(chosen)
+    n = len(chosen)
+    use_progress = console.is_terminal and (n > 1 or (n == 1 and chosen[0].up()))
+    reporter = core._reporter
+
+    if use_progress and hasattr(reporter, "batch_start"):
+        desc = "Restarting servers" if n > 1 else f"Restarting '{chosen[0].name}'"
+        init_status = f"Restarting '{chosen[0].name}'..."
+        reporter.batch_start(desc, total=n, status=init_status)
+        try:
+            for i, s in enumerate(chosen):
+                next_desc = f"Restarting '{chosen[i + 1].name}'..." if i + 1 < n else "Finalizing..."
+                reporter.batch_update(status=f"Restarting '{s.name}'...")
+                try:
+                    servers.restart(s)
+                except Fail as e:
+                    failed.append(f"{s.name}: {e}")
+                    reporter.batch_print(Text("[x] " + failed[-1], style="red"))
+                reporter.batch_update(completed=i + 1, status=next_desc)
+        finally:
+            end_status = "All servers restarted." if not failed else "Restarted with errors."
+            reporter.batch_finish(status=end_status)
+        return failed
+
+    for i, s in enumerate(chosen):
         if i:
             console.print()
         try:
-            servers.stop(s, backup=False if no_backup else None)
+            servers.restart(s)
         except Fail as e:
             failed.append(f"{s.name}: {e}")
             console.print(Text("[x] " + failed[-1], style="red"))
-    if failed:
-        die("Not everything stopped. " + " | ".join(failed))
+    return failed
 
 
 @app.command()
@@ -282,7 +686,9 @@ def restart(which: Optional[str] = which_arg(),
     pick(which)
     if in_:
         return each(lambda s: countdown.schedule(s, "restart", in_))
-    each(servers.restart)
+    failed = restart_each(targets(True))
+    if failed:
+        die("Not everything restarted. " + " | ".join(failed))
 
 
 @app.command("cancel")
@@ -298,12 +704,13 @@ def countdown_run(name: str, plan_id: str):
 
 
 @app.command()
-def kill(yes: bool = typer.Option(False, "--yes", "-y")):
-    """Force-stop a frozen server (loses progress since the last autosave)."""
-    s = one()
-    if not yes:
-        typer.confirm(f"Force-stop '{s.name}'?", abort=True)
-    servers.kill(s)
+def kill(which: Optional[str] = which_arg(), yes: bool = typer.Option(False, "--yes", "-y")):
+    """Force-stop a frozen server (loses progress since the last autosave): mc kill, mc kill all."""
+    pick(which)
+    for s in skip_mcserve(targets(True)):
+        if not yes:
+            typer.confirm(f"Force-stop '{s.name}'?", abort=True)
+        servers.kill(s)
 
 
 @app.command()
@@ -312,7 +719,8 @@ def status():
     def show(s):
         inst = s.inst
         st = s.state()
-        console.print(f"[bold cyan]{s.name}[/]  {s.label} | port {s.port} | {inst.ram_gb} GB | {state_text(st)}")
+        managed = " [dim](managed by mcserve)[/]" if s.owner() == "mcserve" else ""
+        console.print(f"[bold cyan]{s.name}[/]  {s.label} | port {s.port} | {inst.ram_gb} GB | {state_text(st)}{managed}")
         if st == "running":
             on = players.online(s)
             console.print(f"  players: {len(on)} online" + (f" ({', '.join(on)})" if on else ""))
@@ -323,6 +731,7 @@ def status():
                  "offline accounts OK" if s.prop("online-mode") == "false" else "paid accounts only"]
         if inst.autostart: flags.append("autostart")
         if inst.keep_alive: flags.append("keep-alive")
+        if inst.idle_stop: flags.append(f"stops after {inst.idle_stop} min empty")
         if inst.autobackup: flags.append("backup on stop")
         console.print("  " + " | ".join(flags))
     each(show)
@@ -389,10 +798,13 @@ def _windows_console_attach(s):
 
 @app.command("console")
 def console_cmd():
-    """Live server console (type commands; Ctrl-b then d to leave it running)."""
+    """Live server console (type commands; Ctrl-b then d to leave it running). Only the chat: mc chat. Everything at once: mc."""
     s = one()
     if not s.up():
         die(f"'{s.name}' is not running.  (Tip: `mc` opens the live screen, which also lets you start it.)")
+    if s.owner() == "mcserve":
+        die(f"'{s.name}' runs under mcserve, so its console is in the mcserve portal. "
+            f"One command at a time still works: mc -s {s.name} cmd list")
     console.print("[dim]Tip: plain [bold]mc[/bold] shows this console next to live status, players, files and more.[/]")
     if s.docker:
         console.print(f"Opening '{s.name}' console (Docker). Type commands; leave it running with [bold]Ctrl-c[/].")
@@ -465,7 +877,14 @@ def cmd_(command: List[str] = typer.Argument(..., help='e.g. mc cmd time set day
     """Run any server console command and show the reply."""
     s = one()
     s.require_up()
-    s.run_and_show(" ".join(command))
+    cmd_str = " ".join(command)
+    if console.is_terminal:
+        with circle_status(f"Running '{cmd_str}' on '{s.name}'..."):
+            reply = s.run(cmd_str)
+        for line in reply.splitlines() or ["(no reply)"]:
+            core.info(line)
+    else:
+        s.run_and_show(cmd_str)
 
 
 @app.command()
@@ -474,11 +893,16 @@ def crash():
     s = one()
     c = servers.crash_summary(s)
     console.print(f"[bold cyan]{s.name}[/] last exit code: {c['exit']}")
-    console.print(f"[red]{c['headline']}[/]")
+    style = "green" if c["exit"] == 0 and not c["report"] else "red"
+    console.print(f"[{style}]{escape(c['headline'])}[/]")
     if c["report"]:
-        console.print(f"Crash report: {c['report']}")
+        console.print(f"Crash report: {c['report']}", markup=False)
     for line in c["tail"]:
         console.print("  " + line, markup=False, style="dim")
+    for jar in c.get("suspect_jars", ())[:2]:
+        console.print(f"  -> Switch off suspected mod: mc -s {s.name} mods disable {jar}", markup=False, style="yellow")
+    if (c["exit"] not in (None, 0) or c["report"]) and s.loader_info.content and mods.snapshots(s):
+        console.print(f"  -> Or undo the last mod change: mc -s {s.name} mods rollback", markup=False, style="yellow")
     found = [f for f in moddoctor.collect(s) if f.level != "note"]
     if found:
         console.print("\nMods that may explain it", style="bold cyan", markup=False)
@@ -486,11 +910,22 @@ def crash():
 
 
 # ---------- resources ----------
-def bar(pct, width=20):
+def circle_glyph(pct):
+    """Circular progress glyph based on percentage (Unicode escapes for ASCII compliance):
+    \\u25cb (0-19%), \\u25d4 (20-39%), \\u25d1 (40-59%), \\u25d5 (60-84%), \\u25cf (85-100%)."""
+    pct = max(0.0, min(100.0, pct or 0.0))
+    stages = ("\u25cb", "\u25d4", "\u25d1", "\u25d5", "\u25cf")
+    idx = min(len(stages) - 1, int(pct / 100 * (len(stages) - 1)))
+    color = "green" if pct < 60 else "yellow" if pct < 85 else "red"
+    return f"[{color}]{stages[idx]}[/]"
+
+
+def bar(pct, width=18):
     pct = max(0.0, min(100.0, pct or 0.0))
     filled = int(round(pct / 100 * width))
     color = "green" if pct < 60 else "yellow" if pct < 85 else "red"
-    return f"[{color}]{'█' * filled}[/][dim]{'░' * (width - filled)}[/] {pct:4.0f}%"
+    circ = circle_glyph(pct)
+    return f"{circ} [{color}]{'█' * filled}[/][dim]{'░' * (width - filled)}[/] {pct:4.0f}%"
 
 
 def res_history(window):
@@ -550,6 +985,9 @@ def alerts_webhook(url: str = typer.Argument(..., help="Discord webhook URL, or 
 @alerts_app.command("joins")
 def alerts_joins(state: str = typer.Argument(..., metavar="[on|off]")):
     """Also post joins/leaves to the Discord webhook."""
+    state = state.lower()
+    if state not in ("on", "off"):
+        die("Say: mc alerts joins on  or  mc alerts joins off")
     core.save_setting("webhook_joins", state == "on")
     console.print(f"Join/leave posts to Discord: {state}.")
 
@@ -564,10 +1002,116 @@ def alerts_test():
 @app.command("support")
 def support_cmd(lines: int = typer.Option(40, "-n", help="Log lines per server.")):
     """Everything useful for a bug report in one block (copied to the clipboard; passwords and keys are stripped)."""
-    text = support.bundle(lines)
+    if console.is_terminal:
+        with circle_status("Gathering support diagnostics bundle..."):
+            text = support.bundle(lines)
+    else:
+        text = support.bundle(lines)
     console.print(text, markup=False)
     if platform.copy_to_clipboard(text):
         console.print(f"\n{GOOD} Copied to the clipboard.")
+
+
+def _show_root_help():
+    import typer.main
+    root = typer.main.get_command(app)
+    ctx = typer.Context(root, info_name="mc")
+    out = root.get_help(ctx)
+    if out:
+        console.print(out, markup=False)
+
+
+def _show_command_help(words: List[str]):
+    import difflib
+    import typer.main
+    root = typer.main.get_command(app)
+    ctx = typer.Context(root, info_name="mc")
+    curr = root
+    curr_ctx = ctx
+    for word in words:
+        sub = curr.get_command(curr_ctx, word)
+        if sub is None:
+            visible = [n for n, c in getattr(curr, "commands", {}).items() if not getattr(c, "hidden", False)]
+            matches = difflib.get_close_matches(word, visible, n=3)
+            console.print(f"[yellow]Unknown command:[/] '{escape(word)}'.")
+            if matches:
+                console.print(f"Did you mean: {', '.join(matches)}?")
+            console.print("Run [bold]mc commands[/] or [bold]mc help[/] to see all available commands.")
+            raise typer.Exit(code=1)
+        curr_ctx = typer.Context(sub, info_name=word, parent=curr_ctx)
+        curr = sub
+    out = curr.get_help(curr_ctx)
+    if out:
+        console.print(out, markup=False)
+
+
+def _list_all_commands():
+    import typer.main
+    root = typer.main.get_command(app)
+    rows = []
+
+    def usage(cmd):
+        parts = []
+        for p in cmd.params:
+            if p.param_type_name == "argument":
+                name = p.name.rstrip("_").replace("_", " ").replace(" ", "_")
+                parts.append(f"<{name}>" if p.required else f"[{name}]")
+        return " ".join(parts)
+
+    def walk(cmd, prefix):
+        for name, sub in sorted(getattr(cmd, "commands", {}).items()):
+            if getattr(sub, "hidden", False):
+                continue
+            path = f"{prefix} {name}".strip()
+            summary = (sub.help or "").split("\n")[0].strip()
+            rows.append((f"mc {path} {usage(sub)}".strip(), summary))
+            walk(sub, path)
+
+    walk(root, "")
+    for cmd_str, summary in rows:
+        console.print(f"[bold cyan]{cmd_str:<38}[/] {escape(summary)}")
+
+
+@app.command("commands")
+def commands_cmd(topic: Optional[List[str]] = typer.Argument(None, autocompletion=complete_commands, help="Command name to show help for."),
+                 all_: bool = typer.Option(False, "-a", "--all", help="List every command and subcommand.")):
+    """List all mc commands with descriptions, or inspect a specific command."""
+    if topic:
+        normalized = [w.lower() for w in topic]
+        if normalized in (["of", "commands"], ["commands"]):
+            topic = None
+        elif normalized == ["all"]:
+            all_ = True
+            topic = None
+        elif normalized in (["server"], ["servers"]):
+            return servers_cmd()
+    if topic:
+        return _show_command_help(topic)
+    if all_:
+        return _list_all_commands()
+    _show_root_help()
+    console.print("\n[dim]Tip: Run 'mc commands --all' to list all subcommands, or 'mc help <command>' for details.[/]")
+
+
+@app.command("help")
+def help_cmd(topic: Optional[List[str]] = typer.Argument(None, autocompletion=complete_commands, help="Command or topic to explain.")):
+    """Show help for any command, or the full list of commands."""
+    if topic:
+        normalized = [w.lower() for w in topic]
+        if normalized in (["of", "commands"], ["commands"]):
+            topic = None
+        elif normalized == ["all"]:
+            return _list_all_commands()
+        elif normalized in (["server"], ["servers"]):
+            return servers_cmd()
+    if topic:
+        return _show_command_help(topic)
+    _show_root_help()
+    console.print("\n[dim]Tip: Run 'mc commands' to browse all commands, or 'mc help <command>' for details.[/]")
+
+
+app.command("list-commands", hidden=True)(commands_cmd)
+app.command("list", hidden=True)(commands_cmd)
 
 
 @app.command("docs", hidden=True)
@@ -672,12 +1216,13 @@ app.command("top", hidden=True)(res)
 
 # ---------- settings ----------
 @app.command("set")
-def set_cmd(key: Optional[str] = typer.Argument(None, help="Setting name (see `mc set`)."),
+def set_cmd(key: Optional[str] = typer.Argument(None, help="Setting name (see `mc set`).", autocompletion=complete_settings),
             value: Optional[str] = typer.Argument(None)):
     """Show all settings, or change one: mc set difficulty hard."""
     s = one()
     if key is None:
         running = s.accepting()
+        unreadable = None                   # why the game rules can't be read, once one of them couldn't
         for section, group in _sections(s):
             t = Table(box=None, title=f"[bold cyan]{section}[/]", title_justify="left", show_header=False)
             t.add_column(style="bold", min_width=20)
@@ -685,12 +1230,19 @@ def set_cmd(key: Optional[str] = typer.Argument(None, help="Setting name (see `m
             t.add_column(style="green", min_width=4)
             t.add_column(style="dim")
             for st in group:
-                val = settings_schema.current(s, st, running)
+                val = None
+                if not (unreadable and st in settings_schema.GAMERULES):
+                    try:
+                        val = settings_schema.current(s, st, running)
+                    except Fail as e:       # RCON off or silent: show "-", and don't wait for it again for every other rule
+                        unreadable = e
                 live = "live" if st.live or st in settings_schema.GAMERULES else ""
                 t.add_row(st.key, "-" if val is None else val, live, st.label)
             console.print(t)
         if not running:
             console.print("[dim]Game rules show when the server is running.[/]")
+        if unreadable:
+            console.print(f"Game rules couldn't be read: {unreadable}", style="dim", markup=False)
         console.print("[dim]Change with: mc set <name> <value>   ('live' = applies without restart)[/]")
         return
     if value is None:
@@ -745,58 +1297,132 @@ def say(message: List[str]):
 
 
 @app.command()
-def op(names: List[str]):
+def op(names: List[str] = typer.Argument(..., autocompletion=complete_players)):
     """Make players operators."""
     players.op(one(), names)
 
 
 @app.command()
-def deop(names: List[str]):
+def deop(names: List[str] = typer.Argument(..., autocompletion=complete_players)):
     """Remove operator."""
     players.deop(one(), names)
 
 
 @app.command()
-def kick(name: str, reason: List[str] = typer.Argument(None)):
+def kick(name: str = typer.Argument(..., autocompletion=complete_players), reason: List[str] = typer.Argument(None)):
     """Kick a player."""
     players.kick(one(), name, " ".join(reason or []))
 
 
 @app.command()
-def ban(name: str, reason: List[str] = typer.Argument(None)):
-    """Ban a player."""
-    players.ban(one(), name, " ".join(reason or []))
+def ban(name: str = typer.Argument(..., autocompletion=complete_players), reason: List[str] = typer.Argument(None, help="An optional length first (30m, 3d, 2w or forever), then the reason.")):
+    """Ban a player, for good or for a while (mc ban NAME 3d griefing). Works while the server is stopped."""
+    words = list(reason or [])
+    length = words.pop(0) if words and moderation.looks_like_duration(words[0]) else None
+    players.ban(one(), name, " ".join(words), length)
 
 
 @app.command()
-def unban(name: str):
-    """Unban a player."""
+def unban(name: str = typer.Argument(..., autocompletion=complete_players)):
+    """Unban a player (works while the server is stopped)."""
     players.unban(one(), name)
 
 
+@app.command("ban-ip")
+def ban_ip_cmd(target: str = typer.Argument(..., metavar="NAME|IP", help="An address, or a player (the address they last joined from)."),
+               reason: List[str] = typer.Argument(None)):
+    """Ban an address (not available in hidden mode, where everyone arrives from the same one)."""
+    ip = moderation.ban_ip(one(), target, " ".join(reason or []))
+    console.print(Text(f"Banned {ip}."))
+
+
+@app.command("unban-ip")
+def unban_ip_cmd(ip: str):
+    """Lift the ban of an address."""
+    moderation.unban_ip(one(), ip)
+
+
 @app.command("tell")
-def tell_cmd(name: str, message: List[str]):
+def tell_cmd(name: str = typer.Argument(..., autocompletion=complete_players), message: List[str] = typer.Argument(...)):
     """Send a private message to one online player."""
     players.tell(one(), name, " ".join(message))
 
 
 @app.command("player")
-def player_cmd(name: str):
+def player_cmd(name: str = typer.Argument(..., autocompletion=complete_players)):
     """Everything known about one player: roles, ban, playtime, deaths, advancements, last seen."""
     console.print(players.format_details(players.details(one(), name)), markup=False)
 
 
 @app.command("bans")
 def bans_cmd():
-    """Banned players with their reasons."""
-    rows = players.banned(one())
-    if not rows:
+    """Banned players (with how long is left) and banned addresses."""
+    s = one()
+    rows, ips = moderation.ban_rows(s), moderation.banned_ips(s)
+    if not rows and not ips:
         return console.print("Nobody is banned.")
-    for b in rows:
-        console.print(f"{b['name']:<18} {b['reason'] or '(no reason)'}  |  {b['created']}", markup=False)
+    for name, reason, until in rows:
+        console.print(f"{name:<18} {until:<16} {reason or '(no reason)'}", markup=False)
+    for ip, reason, created in ips:
+        console.print(f"{ip:<18} {'address':<16} {reason or '(no reason)'}  |  {created}", markup=False)
 
 
-wl_app = typer.Typer(help="Whitelist: list, add, remove, on, off.")
+blocklist_app = typer.Typer(help="Names that may not join: patterns (regular expressions); a matching name is banned when it joins.")
+app.add_typer(blocklist_app, name="blocklist")
+
+
+@blocklist_app.callback(invoke_without_command=True)
+def blocklist_default(ctx: typer.Context):
+    if ctx.invoked_subcommand is None:
+        blocklist_list()
+
+
+@blocklist_app.command("list")
+def blocklist_list():
+    """Show the blocked name patterns."""
+    s = one()
+    items = moderation.blocklist(s)
+    console.print(Text(f"'{s.name}' blocklist ({len(items)})"), style="bold cyan")
+    for p in items:
+        console.print(Text("  " + p))
+    if not items:
+        console.print(Text("  Nothing blocked. Add a pattern: mc blocklist add '^admin'"), style="dim")
+
+
+@blocklist_app.command("add")
+def blocklist_add(pattern: str):
+    """Block names matching a pattern, e.g. '^admin' or 'xX.*Xx'. The background agent bans a match within about 30 seconds of joining."""
+    moderation.block_add(one(), pattern)
+
+
+@blocklist_app.command("remove")
+def blocklist_remove(pattern: str):
+    """Stop blocking a pattern."""
+    moderation.block_remove(one(), pattern)
+
+
+@app.command("access")
+def access_cmd(mode: Optional[str] = typer.Argument(None, metavar="[open|whitelist|maintenance]",
+                                                    help="open: anyone. whitelist: only listed names. maintenance: only operators.")):
+    """Who may join: mc access open | whitelist | maintenance. Without a word, shows the current mode."""
+    s = one()
+    if mode is None:
+        return console.print(f"'{s.name}' access: {moderation.access_mode(s)}", markup=False)
+    moderation.set_access(s, mode)
+
+
+class _AddByDefault(typer.core.TyperGroup):
+    """`mc whitelist NAME ...` means `mc whitelist add NAME ...`; a near-miss like `remvoe` still says "did you mean"."""
+
+    def resolve_command(self, ctx, args):
+        from difflib import get_close_matches
+        if args and args[0] not in self.commands and not args[0].startswith("-") \
+                and not get_close_matches(args[0], list(self.commands)):
+            args = ["add", *args]
+        return super().resolve_command(ctx, args)
+
+
+wl_app = typer.Typer(help="Whitelist: list, add, remove, on, off. `mc whitelist NAME` adds NAME.", cls=_AddByDefault)
 app.add_typer(wl_app, name="whitelist")
 
 
@@ -804,23 +1430,41 @@ app.add_typer(wl_app, name="whitelist")
 def wl_default(ctx: typer.Context):
     if ctx.invoked_subcommand is None:
         s = one()
-        names = [e["name"] for e in s.json_list("whitelist.json")]
+        names = sorted((e["name"] for e in players._entries(s, "whitelist.json") if isinstance(e.get("name"), str)),
+                       key=str.lower)
         state = "on" if s.prop("white-list") == "true" else "off"
         console.print(f"[bold cyan]'{s.name}' whitelist ({state}, {len(names)})[/]")
         for n in names:
-            console.print(f"  {n}")
+            console.print(f"  {n}", markup=False)
+        for n in players.whitelist_problems(s):
+            console.print(f"[yellow]{escape(n)} is saved under a paid-account ID only, so a cracked login won't match. "
+                          f"Fix: mc whitelist add {escape(n)}[/]")
 
 
 @wl_app.command("add")
-def wl_add(names: List[str]): players.whitelist_add(one(), names)
+def wl_add(names: List[str] = typer.Argument(..., autocompletion=complete_players)): players.whitelist_add(one(), names)
 
 
 @wl_app.command("remove")
-def wl_remove(names: List[str]): players.whitelist_remove(one(), names)
+def wl_remove(names: List[str] = typer.Argument(..., autocompletion=complete_players)): players.whitelist_remove(one(), names)
 
 
 @wl_app.command("online")
 def wl_online(): players.whitelist_online(one())
+
+
+@wl_app.command("import")
+def wl_import(file: str = typer.Argument(..., help="A text file with one player name per line (# starts a comment).")):
+    """Add every name in a file. Lines that aren't player names are reported and skipped."""
+    good, bad = moderation.whitelist_import(one(), file)
+    console.print(Text(f"{len(good)} name(s) added, {len(bad)} line(s) skipped."))
+
+
+@wl_app.command("export")
+def wl_export(file: Optional[str] = typer.Argument(None, help="Where to write the names. Without it they are printed.")):
+    """Write the whitelist's names, one per line."""
+    text = moderation.whitelist_export(one(), file)
+    console.print(Text(f"Wrote {len(text.splitlines())} name(s) to {file}.") if file else Text(text, no_wrap=False), soft_wrap=True)
 
 
 @wl_app.command("on")
@@ -851,14 +1495,24 @@ def dp_default(ctx: typer.Context):
 @dp_app.command("add")
 def dp_add(path: str = typer.Argument(..., help="A datapack .zip or folder (pack.mcmeta at its top).")):
     """Add a datapack to the world (a running server runs /reload)."""
-    datapacks.add(one(), path)
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Adding datapack to '{s.name}'..."):
+            datapacks.add(s, path)
+    else:
+        datapacks.add(s, path)
 
 
 @dp_app.command("search")
 def dp_search(query: List[str]):
     """Find datapacks on Modrinth that work on this server's version."""
     s = one()
-    hits = datapacks.search(s, " ".join(query))
+    q_str = " ".join(query)
+    if console.is_terminal:
+        with circle_status(f"Searching datapacks on Modrinth for '{q_str}'..."):
+            hits = datapacks.search(s, q_str)
+    else:
+        hits = datapacks.search(s, q_str)
     if not hits:
         return console.print("No datapacks found for that.")
     for h in hits:
@@ -870,19 +1524,32 @@ def dp_search(query: List[str]):
 @dp_app.command("install")
 def dp_install(names: List[str]):
     """Install datapacks from Modrinth (a running server runs /reload)."""
-    datapacks.install(one(), names)
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Resolving & installing datapacks on '{s.name}'..."):
+            datapacks.install(s, names)
+    else:
+        datapacks.install(s, names)
 
 
 @dp_app.command("update")
 def dp_update():
     """Update Modrinth datapacks that have a newer build."""
-    datapacks.update(one())
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Checking & updating datapacks on '{s.name}'..."):
+            datapacks.update(s)
+    else:
+        datapacks.update(s)
 
 
 @dp_app.command("remove")
-def dp_remove(name: str):
-    """Move a datapack out of the world into backups/."""
-    datapacks.remove(one(), name)
+def dp_remove(name: Optional[str] = typer.Argument(None, autocompletion=complete_datapacks)):
+    """Move a datapack out of the world into backups/. Without a name, pick one from the list."""
+    s = one()
+    if name is None:
+        name = pick_one(f"Datapacks of '{s.name}'", datapacks.installed(s), lambda d: d["name"], "Which datapack? See: mc datapack")["name"]
+    datapacks.remove(s, name)
 
 
 pw_app = typer.Typer(help="EasyAuth login passwords.")
@@ -915,7 +1582,11 @@ def side(client_side):
 def mods_default(ctx: typer.Context):
     if ctx.invoked_subcommand is None:
         def show(s):
-            entries, manual = mods.sync(s)
+            if console.is_terminal:
+                with circle_status(f"Checking '{s.name}' mods..."):
+                    entries, manual = mods.sync(s)
+            else:
+                entries, manual = mods.sync(s)
             t = Table(box=None, header_style="bold cyan", title=f"[bold cyan]'{s.name}' mods ({s.label})[/]",
                       title_justify="left")
             for col in ("MOD", "VERSION", "WHO NEEDS IT", ""):
@@ -924,23 +1595,32 @@ def mods_default(ctx: typer.Context):
                 t.add_row(e.slug, e.version_number, side(e.client_side), "pinned" if e.pinned else "")
             for f in manual:
                 t.add_row(f, "[dim]manual jar[/]", "", "")
+            for f in mods.disabled_files(s):
+                t.add_row(escape(f.removesuffix(".jar.disabled")), "[dim]switched off[/]", "", f"mc mods enable {escape(f.removesuffix('.jar.disabled'))}")
             console.print(t)
         each(show)
 
 
 @mods_app.command("search")
-def mods_search(query: List[str]):
+def mods_search(query: List[str],
+                source: Optional[str] = typer.Option(None, "--source", "-s", help="Where to search: modrinth | curseforge | all.")):
     """Find mods that work on this server."""
     s = one()
-    hits = mods.search(s, " ".join(query))
+    with circle_status(f"Searching {source or 'mods'}..."):
+        if source is not None:
+            hits = mods.search(s, " ".join(query), source=source)
+        else:
+            hits = mods.search(s, " ".join(query))
     if not hits:
         return console.print(f"No {s.label} server-compatible mods found.")
     t = Table(box=None, header_style="bold cyan", title="Install with: mc mods add <slug>", title_justify="left")
     for col in ("SLUG", "DOWNLOADS", "WHO NEEDS IT", "DESCRIPTION"):
         t.add_column(col, overflow="fold")
     for h in hits:
-        t.add_row(f"[bold]{h['slug']}[/]", f"{h['downloads']:,}", side(h.get("client_side")),
-                  " ".join(h["description"].split())[:70])
+        dls = h.get("downloads", h.get("downloadCount", 0))
+        dls_str = f"{dls:,}" if isinstance(dls, int) else str(dls)
+        t.add_row(f"[bold]{h['slug']}[/]", dls_str, side(h.get("client_side")),
+                  " ".join(h.get("description", "").split())[:70])
     console.print(t)
 
 
@@ -950,25 +1630,102 @@ def _restart_hint(s):
 
 
 @mods_app.command("add")
-def mods_add(names: List[str]):
-    """Install mods (+ required dependencies)."""
+def mods_add(names: Optional[List[str]] = typer.Argument(None),
+             preset: Optional[str] = typer.Option(None, "--preset", help=f"Install a set of mods: {', '.join(mods.PRESETS)}."),
+             source: Optional[str] = typer.Option(None, "--source", help="Source: modrinth | curseforge")):
+    """Install mods (+ required dependencies), or a named set with --preset."""
     s = one()
-    mods.add(s, names, notes=True)
+    with circle_status("Resolving & adding mods..."):
+        if preset:
+            mods.add_preset(s, preset)
+        if names or not preset:
+            if source is not None:
+                mods.add(s, names or [], notes=True, source=source)
+            else:
+                mods.add(s, names or [], notes=True)
     _restart_hint(s)
 
 
+@mods_app.command("curseforge-key")
+def mods_curseforge_key(key: Optional[str] = typer.Argument(None, help="CurseForge API key, or 'clear' to remove.")):
+    """Set, view or clear the CurseForge API key."""
+    if key is None:
+        if curseforge.is_configured():
+            console.print(f"{GOOD} CurseForge API key is set ({curseforge.mask_key()}).")
+        else:
+            console.print("CurseForge API key is not set. Get a free key at: https://console.curseforge.com/")
+            console.print("Then set it with: mc mods curseforge-key <KEY>  (or: mc config curseforge-key <KEY>)")
+    else:
+        curseforge.set_api_key(key)
+        if curseforge.is_configured():
+            console.print(f"{GOOD} CurseForge API key saved ({curseforge.mask_key()}). Stored securely in .mc-settings.json.")
+        else:
+            console.print(f"{GOOD} CurseForge API key cleared.")
+
+
+@mods_app.command("disable")
+def mods_disable(name: Optional[str] = typer.Argument(None, autocompletion=complete_mods)):
+    """Switch a mod off without removing it (the way to find which mod crashes the server). Stop the server first. Undo: mc mods enable."""
+    s = one()
+    if name is None:
+        entries, manual = mods.read_lock(s)
+        found = [e.slug for e in entries.values()] + [m.removesuffix(".jar") for m in manual]
+        name = pick_one(f"Mods on '{s.name}'", sorted(found), str, "Which mod? See installed ones with: mc mods")
+    mods.disable(s, name)
+    _restart_hint(s)
+
+
+@mods_app.command("enable")
+def mods_enable(name: Optional[str] = typer.Argument(None, autocompletion=complete_disabled_mods)):
+    """Switch a mod that was switched off back on. Stop the server first."""
+    s = one()
+    if name is None:
+        name = pick_one(f"Switched-off mods on '{s.name}'", [f.removesuffix(".jar.disabled") for f in mods.disabled_files(s)], str,
+                        "Which mod? See the switched-off ones with: mc mods")
+    mods.enable(s, name)
+    _restart_hint(s)
+
+
+@mods_app.command("snapshots")
+def mods_snapshots():
+    """The saved copies of the mods folder (one is made before every add, remove, update and switch). Roll back with: mc mods rollback N."""
+    s = one()
+    rows = mods.snapshot_rows(s)
+    if not rows:
+        return console.print(Text("No saved copy yet. One is made before the next mc mods add, remove or update."))
+    for n, name, why, count in rows:
+        console.print(Text(f"{n:>2}. {name}  ({count} files)  {why}"), soft_wrap=True)
+
+
+@mods_app.command("rollback")
+def mods_rollback(number: Optional[str] = typer.Argument(None, metavar="[N]", help="Which copy (see mc mods snapshots). Default: the newest."),
+                  good: bool = typer.Option(False, "--good", help="Restore the last mod set that booted cleanly.")):
+    """Put the mods folder back as it was in a saved copy. What it replaces is kept too, so this can be undone. Stop the server first."""
+    s = one()
+    target = "good" if good else number
+    if console.is_terminal:
+        with circle_status(f"Restoring mods snapshot for '{s.name}'..."):
+            mods.rollback(s, target)
+    else:
+        mods.rollback(s, target)
+
+
 @mods_app.command("add-jar")
-def mods_add_jar(path: str = typer.Argument(..., help="A mod .jar you downloaded (e.g. from CurseForge).")):
-    """Copy a downloaded Fabric mod .jar into mods/ (for mods that aren't on Modrinth)."""
+def mods_add_jar(path: str = typer.Argument(..., help="A mod or plugin .jar you downloaded (e.g. from CurseForge).")):
+    """Copy a downloaded mod or plugin .jar into mods/ or plugins/ (for ones that aren't on Modrinth); it must suit this server's loader."""
     s = one()
     mods.add_jar(s, path)
     _restart_hint(s)
 
 
 @mods_app.command("remove")
-def mods_remove(names: List[str]):
-    """Uninstall mods."""
+def mods_remove(names: Optional[List[str]] = typer.Argument(None, autocompletion=complete_mods)):
+    """Uninstall mods. Without a name, pick one from the list."""
     s = one()
+    if not names:
+        entries, manual = mods.read_lock(s)
+        found = [e.slug for e in entries.values()] + [m.removesuffix(".jar") for m in manual]
+        names = [pick_one(f"Mods on '{s.name}'", sorted(found), str, "Which mod? See installed ones with: mc mods")]
     mods.remove(s, names)
     _restart_hint(s)
 
@@ -979,13 +1736,20 @@ def mods_update():
     def run(s):
         if mods.update(s):
             _restart_hint(s)
-    each(run)
+    with circle_status("Checking for mod updates..."):
+        each(run)
 
 
 @mods_app.command("explain")
 def mods_explain(name: str = typer.Argument(..., help="A Modrinth slug, or a mod/jar that is installed.")):
     """Have the tiny local model read a mod's page and say what it does and what setup it needs (needs: mc llm start)."""
-    for line in modnotes.explain(one(), name):
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Analyzing mod '{name}' with local AI..."):
+            lines = list(modnotes.explain(s, name))
+    else:
+        lines = list(modnotes.explain(s, name))
+    for line in lines:
         console.print(line, markup=False)
 
 
@@ -1029,12 +1793,19 @@ def mods_config(fix: bool = typer.Option(False, "--fix", help="Move unreadable o
 def mods_doctor(
         jar: Optional[str] = typer.Argument(None, help="A mod .jar you haven't installed yet: what would it need?"),
         fix: bool = typer.Option(False, "--fix", help="Install missing libraries, update mods built for another "
-                                 "Minecraft version, move useless jars aside (into backups/, never deleted).")):
+                                 "Minecraft version, move useless jars aside (into backups/, never deleted)."),
+        now: bool = typer.Option(False, "--now", help="With --fix on a running server: warn the players, stop it, fix, start it again.")):
     """Find mods that need something (a library, setup, another version) or clash, and say how to fix it."""
     s = one()
     mods.require_modded(s)
+    if now and not fix:
+        die("--now goes with --fix.")
     if jar:
-        meta, found = moddoctor.preview(s, jar)
+        if console.is_terminal:
+            with circle_status(f"Inspecting jar '{jar}'..."):
+                meta, found = moddoctor.preview(s, jar)
+        else:
+            meta, found = moddoctor.preview(s, jar)
         if meta.kind:
             needs = [n.id + ("" if n.range in ("", "*") else f" {n.range}") for n in meta.needs
                      if n.required and n.id not in moddoctor.PLATFORM]
@@ -1044,7 +1815,11 @@ def mods_doctor(
             console.print("[ok] Nothing missing: it can be added as it is.", markup=False, style="green")
         show_findings(s, found)
     elif fix:
-        done, left = moddoctor.fix(s)
+        if console.is_terminal:
+            with circle_status(f"Fixing mod issues on '{s.name}'..."):
+                done, left = moddoctor.fix_now(s) if now else moddoctor.fix(s)
+        else:
+            done, left = moddoctor.fix_now(s) if now else moddoctor.fix(s)
         console.print(f"[ok] Fixed {len(done)} thing(s)." if done else "[i] Nothing could be fixed automatically.",
                       markup=False, style="green" if done else "yellow")
         if left:
@@ -1053,22 +1828,34 @@ def mods_doctor(
         elif done:
             console.print("[ok] No problems left. Start the server to try it.", markup=False, style="green")
     else:
-        found = moddoctor.collect(s)
+        if console.is_terminal:
+            with circle_status(f"Inspecting '{s.name}' mods..."):
+                found = moddoctor.collect(s)
+        else:
+            found = moddoctor.collect(s)
         console.print(moddoctor.headline(found), markup=False,
                       style="green" if not [f for f in found if f.level != "note"] else "yellow")
         show_findings(s, found)
 
 
 @mods_app.command("pin")
-def mods_pin(name: str):
-    """Keep a mod at its current version."""
-    mods.pin(one(), name, True)
+def mods_pin(name: Optional[str] = typer.Argument(None, autocompletion=complete_mods)):
+    """Keep a mod at its current version. Without a name, pick one from the list."""
+    s = one()
+    if name is None:
+        entries, manual = mods.read_lock(s)
+        name = pick_one(f"Mods on '{s.name}'", sorted(e.slug for e in entries.values()), str, "Which mod? See installed ones with: mc mods")
+    mods.pin(s, name, True)
 
 
 @mods_app.command("unpin")
-def mods_unpin(name: str):
-    """Allow a pinned mod to update again."""
-    mods.pin(one(), name, False)
+def mods_unpin(name: Optional[str] = typer.Argument(None, autocompletion=complete_mods)):
+    """Allow a pinned mod to update again. Without a name, pick one from the list."""
+    s = one()
+    if name is None:
+        entries, manual = mods.read_lock(s)
+        name = pick_one(f"Mods on '{s.name}'", sorted(e.slug for e in entries.values()), str, "Which mod? See installed ones with: mc mods")
+    mods.pin(s, name, False)
 
 
 # ---------- upgrades & packs ----------
@@ -1081,7 +1868,11 @@ def upgrade(version: Optional[str] = typer.Argument(None, help="Target version (
     """Move a server (and its mods) to another Minecraft version, safely."""
     from . import upgrade as up
     s = one()
-    p = up.plan(s, version)
+    if console.is_terminal:
+        with circle_status(f"Checking upgrade compatibility for '{s.name}'..."):
+            p = up.plan(s, version)
+    else:
+        p = up.plan(s, version)
     inst = s.inst
     console.print(f"[bold cyan]{s.name}[/]: Minecraft {inst.mc_version} -> [bold]{p.target}[/]"
                   + (f" | {s.loader_info.label} {inst.loader_version} -> {p.loader_version}" if p.loader_version else "")
@@ -1103,7 +1894,11 @@ def upgrade(version: Optional[str] = typer.Argument(None, help="Target version (
         return console.print(verdict + f"  Run: mc -s {s.name} upgrade {p.target}")
     if not yes:
         typer.confirm(f"Upgrade '{s.name}' to {p.target}? (world + mods are backed up first)", abort=True)
-    up.apply(p, drop_missing, allow_downgrade)
+    if console.is_terminal:
+        with circle_status(f"Upgrading '{s.name}' to {p.target}..."):
+            up.apply(p, drop_missing, allow_downgrade)
+    else:
+        up.apply(p, drop_missing, allow_downgrade)
 
 
 pack_app = typer.Typer(help="Modpacks for friends' game clients.")
@@ -1123,7 +1918,11 @@ def pack_default(ctx: typer.Context):
 @pack_app.command("set")
 def pack_set(url: str, required: Optional[bool] = typer.Option(None, "--required/--optional", help="Kick players who refuse it.")):
     """Offer a resource pack to players when they join (downloads it once to compute the checksum)."""
-    resourcepack.set_pack(one(), url, required)
+    if console.is_terminal:
+        with circle_status("Downloading resource pack to compute checksum..."):
+            resourcepack.set_pack(one(), url, required)
+    else:
+        resourcepack.set_pack(one(), url, required)
 
 
 @pack_app.command("clear")
@@ -1136,7 +1935,12 @@ def pack_clear():
 def pack_export(folder: str = typer.Argument("~/Downloads")):
     """Make a .mrpack of the client mods players need (import it in Modrinth App / Prism)."""
     from . import upgrade as up
-    up.export_client_pack(one(), folder)
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Exporting client modpack for '{s.name}'..."):
+            up.export_client_pack(s, folder)
+    else:
+        up.export_client_pack(s, folder)
 
 
 # ---------- backups & worlds ----------
@@ -1144,10 +1948,53 @@ backup_app = typer.Typer(help="World backups.")
 app.add_typer(backup_app, name="backup")
 
 
+def backup_each(chosen, label: str = "world"):
+    """Back up every server in `chosen`; one that won't back up doesn't keep the others from backing up. Returns the failures as sentences."""
+    failed = []
+    n = len(chosen)
+    use_progress = console.is_terminal and n > 1
+    reporter = core._reporter
+
+    if use_progress and hasattr(reporter, "batch_start"):
+        desc = "Backing up servers"
+        init_status = f"Backing up '{chosen[0].name}'..."
+        reporter.batch_start(desc, total=n, status=init_status)
+        try:
+            for i, s in enumerate(chosen):
+                next_desc = f"Backing up '{chosen[i + 1].name}'..." if i + 1 < n else "Finalizing..."
+                reporter.batch_update(status=f"Backing up '{s.name}'...")
+                try:
+                    backups.make_backup(s, label=label)
+                except Fail as e:
+                    failed.append(f"{s.name}: {e}")
+                    reporter.batch_print(Text("[x] " + failed[-1], style="red"))
+                reporter.batch_update(completed=i + 1, status=next_desc)
+        finally:
+            end_status = "All backups complete." if not failed else "Backups finished with errors."
+            reporter.batch_finish(status=end_status)
+        return failed
+
+    for i, s in enumerate(chosen):
+        if i:
+            console.print()
+        try:
+            if console.is_terminal:
+                with circle_status(f"Backing up '{s.name}'..."):
+                    backups.make_backup(s, label=label)
+            else:
+                backups.make_backup(s, label=label)
+        except Fail as e:
+            failed.append(f"{s.name}: {e}")
+            console.print(Text("[x] " + failed[-1], style="red"))
+    return failed
+
+
 @backup_app.callback(invoke_without_command=True)
 def backup_default(ctx: typer.Context):
     if ctx.invoked_subcommand is None:
-        each(backups.make_backup)
+        failed = backup_each(targets(True))
+        if failed:
+            die("Not everything backed up. " + " | ".join(failed))
 
 
 @backup_app.command("list")
@@ -1169,14 +2016,21 @@ def backup_list():
 
 
 @backup_app.command("restore")
-def backup_restore(which: str, yes: bool = typer.Option(False, "--yes", "-y")):
-    """Restore a backup (current world is kept in backups/)."""
+def backup_restore(which: Optional[str] = typer.Argument(None, autocompletion=complete_backups), yes: bool = typer.Option(False, "--yes", "-y")):
+    """Restore a backup (current world is kept in backups/). Without a name or number, pick one from the list."""
     s = one()
+    if which is None:
+        which = pick_one(f"Backups of '{s.name}'", backups.list_backups(s), lambda p: f"{p.name}  ({backups.size_mb(p):,.0f} MB, {backups.status(p)})",
+                         "Which backup? See: mc backup list").name
     chosen = backups.pick(s, which)
     if not yes:
         console.print(backups.describe_text(backups.describe(s, chosen.name)), markup=False)
         typer.confirm(f"Replace '{s.name}' world with {chosen.name}?", abort=True)
-    backups.restore(s, chosen.name)
+    if console.is_terminal:
+        with circle_status(f"Restoring {chosen.name}..."):
+            backups.restore(s, chosen.name)
+    else:
+        backups.restore(s, chosen.name)
 
 
 @backup_app.command("verify")
@@ -1184,11 +2038,20 @@ def backup_verify(which: Optional[str] = typer.Argument(None, help="Backup # or 
     """Check backups are readable zips containing a world."""
     s = one()
     if which:
-        p = backups.pick(s, which)
-        r = backups.verify(p)
+        if console.is_terminal:
+            with circle_status(f"Verifying backup {which}..."):
+                p = backups.pick(s, which)
+                r = backups.verify(p)
+        else:
+            p = backups.pick(s, which)
+            r = backups.verify(p)
         console.print(f"{p.name}: " + (f"{GOOD} ({r['files']} files)" if r["ok"] else f"{FAIL} {r['problem']}"))
         return
-    results = backups.verify_all(s)
+    if console.is_terminal:
+        with circle_status("Verifying backup(s)..."):
+            results = backups.verify_all(s)
+    else:
+        results = backups.verify_all(s)
     bad = [n for n, v in results.items() if v == "corrupt"]
     console.print(f"{len(results) - len(bad)} of {len(results)} backups verified." + (f" [red]Corrupt: {', '.join(bad)}[/]" if bad else ""))
 
@@ -1196,7 +2059,13 @@ def backup_verify(which: Optional[str] = typer.Argument(None, help="Backup # or 
 @backup_app.command("push")
 def backup_push(remote_name: Optional[str] = typer.Argument(None, help="Saved remote (mc remote list); default: backup_push_to.")):
     """Copy the newest verified backup to a remote machine (nothing is deleted there)."""
-    backups.push(one(), remote_name)
+    s = one()
+    target = remote_name or getattr(s.inst, "backup_push_to", None) or "remote"
+    if console.is_terminal:
+        with circle_status(f"Pushing newest backup of '{s.name}' to '{target}'..."):
+            backups.push(s, remote_name)
+    else:
+        backups.push(s, remote_name)
 
 
 @backup_app.command("prune")
@@ -1211,14 +2080,55 @@ def backup_auto(state: str = typer.Argument(..., help="on or off")):
     backups.set_auto(one(), state == "on")
 
 
-world_app = typer.Typer(help="Import, export or rename the world.")
+world_app = typer.Typer(help="List, import, export, rename or duplicate the world, or start a new one.")
 app.add_typer(world_app, name="world")
 
 
+@world_app.callback(invoke_without_command=True)
+def world_default(ctx: typer.Context):
+    if ctx.invoked_subcommand is None:
+        world_list()
+
+
+@world_app.command("list")
+def world_list():
+    """The world, the worlds that were put aside, and the backups: size, Minecraft version, seed, and how to bring each back."""
+    s = one()
+    rows = worlds.list_worlds(s)
+    if not rows:
+        return console.print(Text(f"'{s.name}' has no world yet. Start it once to make one."))
+    shown = {"current": "now", "aside": "put aside", "backup": "backup"}
+    for r in rows:
+        console.print(Text(f"{shown[r.kind]:<10}{r.name}  ({worlds.format_row(r)})"), style="bold" if r.kind == "current" else None, soft_wrap=True)
+        if r.command:
+            console.print(Text("          -> " + r.command), style="dim", soft_wrap=True)
+
+
 @world_app.command("import")
-def world_import(path: str):
-    """Swap in a world from a .zip or folder (old one kept)."""
-    backups.world_import(one(), path)
+def world_import(path: Optional[str] = typer.Argument(None, help="A world .zip or folder. Without it: pick one of your singleplayer worlds.")):
+    """Swap in a world from a .zip or folder (old one kept). A world from a newer Minecraft than the server is refused."""
+    s = one()
+    if path is None:
+        saves = worlds.singleplayer_saves()
+        if not saves:
+            die("No singleplayer worlds found. Give the world: mc world import PATH   (a folder or a .zip)")
+        for i, sv in enumerate(saves, 1):
+            when = f"{datetime_fmt(sv.last_played)}" if sv.last_played else "never played"
+            console.print(Text(f"{i:>2}. {sv.name}  ({sv.version or 'unknown version'}, {when}, {sv.source})"), soft_wrap=True)
+        choice = typer.prompt("Which world (number)", type=int)
+        if not 1 <= choice <= len(saves):
+            die("That number isn't in the list.")
+        path = str(saves[choice - 1].path)
+    if console.is_terminal:
+        with circle_status(f"Importing world into '{s.name}'..."):
+            backups.world_import(s, path)
+    else:
+        backups.world_import(s, path)
+
+
+def datetime_fmt(ts):
+    from datetime import datetime
+    return f"{datetime.fromtimestamp(ts):%Y-%m-%d}"
 
 
 @world_app.command("rename")
@@ -1228,9 +2138,127 @@ def world_rename(new: str = typer.Argument(..., help="New world name, e.g. survi
 
 
 @world_app.command("export")
-def world_export(folder: str = typer.Argument("~/Downloads")):
-    """Zip the world to share it."""
-    backups.world_export(one(), folder)
+def world_export(folder: str = typer.Argument("~/Downloads"),
+                 singleplayer: bool = typer.Option(False, "--singleplayer", help="Copy it into your singleplayer saves instead of zipping it."),
+                 to: Optional[str] = typer.Option(None, "--to", help="With --singleplayer: the saves folder to use.")):
+    """Zip the world to share it, or copy it into your singleplayer saves (--singleplayer)."""
+    s = one()
+    if singleplayer:
+        if console.is_terminal:
+            with circle_status("Exporting world to singleplayer saves..."):
+                worlds.export_singleplayer(s, to)
+        else:
+            worlds.export_singleplayer(s, to)
+    else:
+        if console.is_terminal:
+            with circle_status(f"Exporting and compressing world for '{s.name}'..."):
+                backups.world_export(s, folder)
+        else:
+            backups.world_export(s, folder)
+
+
+@world_app.command("duplicate")
+def world_duplicate(new: str = typer.Argument(..., help="Name of the new server."), port: Optional[int] = None):
+    """Make a new server with a copy of this world, the same mods and settings. Stop this server first."""
+    if console.is_terminal:
+        with circle_status(f"Cloning server '{one().name}' to '{new}' (with world)..."):
+            servers.clone(one().name, new, port, with_world=True)
+    else:
+        servers.clone(one().name, new, port, with_world=True)
+
+
+@world_app.command("new")
+def world_new(seed: Optional[str] = typer.Option(None, "--seed", help="Any text or number; empty = random."),
+              kind: str = typer.Option("normal", "--type", help=f"One of: {', '.join(worlds.WORLD_TYPES)}."),
+              name: Optional[str] = typer.Option(None, "--name", help="A new world folder name.")):
+    """Put the world aside (into backups/) and make a new one the next time the server starts. Stop the server first."""
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Setting up new world for '{s.name}'..."):
+            worlds.new_world(s, seed, kind, name)
+    else:
+        worlds.new_world(s, seed, kind, name)
+
+
+def compact_one(s, dry_run: bool = False, no_backup: bool = False, upgrade: bool = False):
+    """Compact a single server's world and print summary."""
+    action_label = "Analyzing" if dry_run else "Compacting"
+    if console.is_terminal:
+        with circle_status(f"{action_label} world files for '{s.name}'..."):
+            res = worlds.compact_world(s, dry_run=dry_run, upgrade=upgrade, backup=not no_backup)
+    else:
+        res = worlds.compact_world(s, dry_run=dry_run, upgrade=upgrade, backup=not no_backup)
+
+    saved_mb = res["saved_bytes"] / 2**20
+    before_mb = res["before_bytes"] / 2**20
+    after_mb = res["after_bytes"] / 2**20
+    pct = (res["saved_bytes"] / res["before_bytes"] * 100) if res["before_bytes"] else 0.0
+
+    console.print(f"[bold cyan]World for '{s.name}' ({s.label})[/]")
+    console.print(f"  Scanned {res['files_scanned']} region file(s) ({res['chunks']:,} chunks)")
+    if res["files_compacted"] > 0:
+        console.print(f"  Compacted {res['files_compacted']} fragmented file(s)")
+        console.print(f"  Size: {before_mb:.1f} MB -> {after_mb:.1f} MB")
+        prefix = "Dry run: " if dry_run else ""
+        console.print(f"[bold green]{OK}[/] {prefix}{saved_mb:.1f} MB saved ({pct:.1f}% reduction).")
+        if dry_run:
+            console.print("  [dim]Run without --dry-run to apply compaction.[/]")
+    else:
+        console.print(f"[bold green]{OK}[/] World is already fully compacted (0 bytes to save).")
+    return res
+
+
+@world_app.command("compact")
+def world_compact(which: Optional[str] = which_arg(),
+                  dry_run: bool = typer.Option(False, "--dry-run", help="Analyze potential savings without writing changes."),
+                  no_backup: bool = typer.Option(False, "--no-backup", help="Skip the pre-compaction backup."),
+                  upgrade: bool = typer.Option(False, "--upgrade", help="Also run Minecraft's --forceUpgrade to upgrade chunk schemas & lighting.")):
+    """Defragment and compact region (.mca) files to reclaim disk space: mc world compact."""
+    pick(which)
+    chosen = targets(True)
+    if console.is_terminal and len(chosen) > 1:
+        core.batch_start("Compacting worlds", total=len(chosen), status=f"Compacting '{chosen[0].name}'...")
+        try:
+            for i, s in enumerate(chosen):
+                core.batch_update(completed=i, status=f"Compacting '{s.name}'...")
+                if i:
+                    core.batch_print("")
+                compact_one(s, dry_run=dry_run, no_backup=no_backup, upgrade=upgrade)
+                core.batch_update(completed=i + 1)
+        finally:
+            core.batch_finish(status="Compaction complete")
+        return
+    for i, s in enumerate(chosen):
+        if i:
+            console.print()
+        compact_one(s, dry_run=dry_run, no_backup=no_backup, upgrade=upgrade)
+
+
+@world_app.command("optimize")
+def world_optimize(which: Optional[str] = which_arg(),
+                   dry_run: bool = typer.Option(False, "--dry-run", help="Analyze potential savings without writing changes."),
+                   no_backup: bool = typer.Option(False, "--no-backup", help="Skip the pre-compaction backup."),
+                   upgrade: bool = typer.Option(False, "--upgrade", help="Also run Minecraft's --forceUpgrade to upgrade chunk schemas & lighting.")):
+    """Optimize and compact world files: mc world optimize."""
+    return world_compact(which=which, dry_run=dry_run, no_backup=no_backup, upgrade=upgrade)
+
+
+@app.command("compact", hidden=True)
+def compact_alias(which: Optional[str] = which_arg(),
+                  dry_run: bool = typer.Option(False, "--dry-run"),
+                  no_backup: bool = typer.Option(False, "--no-backup"),
+                  upgrade: bool = typer.Option(False, "--upgrade")):
+    """Alias for: mc world compact."""
+    return world_compact(which=which, dry_run=dry_run, no_backup=no_backup, upgrade=upgrade)
+
+
+@app.command("optimize-world", hidden=True)
+def optimize_world_alias(which: Optional[str] = which_arg(),
+                         dry_run: bool = typer.Option(False, "--dry-run"),
+                         no_backup: bool = typer.Option(False, "--no-backup"),
+                         upgrade: bool = typer.Option(False, "--upgrade")):
+    """Alias for: mc world optimize."""
+    return world_compact(which=which, dry_run=dry_run, no_backup=no_backup, upgrade=upgrade)
 
 
 # ---------- health & sharing ----------
@@ -1238,7 +2266,11 @@ def world_export(folder: str = typer.Argument("~/Downloads")):
 def doctor():
     """Check for lag, VPN, firewall, port and security problems."""
     tgt = targets(True) if STATE["target"] else all_servers()
-    checks = network.doctor(tgt, auth=True)
+    if console.is_terminal:
+        with circle_status("Running system & network diagnostics..."):
+            checks = network.doctor(tgt, auth=True)
+    else:
+        checks = network.doctor(tgt, auth=True)
     group = None
     for c in checks:
         if c.group != group:
@@ -1249,6 +2281,145 @@ def doctor():
             console.print(f"    [dim]-> {c.fix}[/]")
     bad = sum(not c.good for c in checks)
     console.print("\n" + ("[green]All good![/]" if not bad else f"[yellow]{bad} thing(s) to look at above.[/]"))
+    for s in tgt:                                      # one line each: the whole answer is `mc health`
+        try:
+            text, level = health.verdict(health.report(s))
+        except Exception:                              # noqa: BLE001 - the verdict is a bonus; the checks above are the doctor
+            continue
+        console.print(Text(f"Health of '{s.name}': {text}" + ("" if level == health.OK else f"   (details: mc -s {s.name} health)")),
+                      style={health.OK: "green", health.WARN: "yellow", health.BAD: "red"}[level])
+
+
+HEALTH_STYLE = {health.OK: "green", health.WARN: "yellow", health.BAD: "red", health.NOTE: "cyan"}
+
+
+def show_health(s, online):
+    if console.is_terminal:
+        with circle_status(f"Evaluating health of '{s.name}'..."):
+            items = health.report(s, online=online)
+    else:
+        items = health.report(s, online=online)
+    console.print(Text(f"Health of '{s.name}' ({s.label})"), style="bold cyan")
+    for level, text in health.lines(items):
+        console.print(Text(text), style=HEALTH_STYLE[level] if not text.startswith("==") else "bold", soft_wrap=True)
+    text, level = health.verdict(items)
+    console.print(Text(f"Verdict: {text}"), style="bold " + HEALTH_STYLE[level])
+    return level
+
+
+@app.command("health")
+def health_cmd(watch: bool = typer.Option(False, "--watch", help="Redraw every 5 seconds, with the last hour of tick time and RAM."),
+               updates: bool = typer.Option(False, "--updates", help="Also ask Modrinth whether mods have updates (needs the internet).")):
+    """One traffic-light answer: is the server healthy, and if not, what to do (speed, memory, disk, crashes, backups, mods, security)."""
+    s = one()
+    if not watch:
+        if show_health(s, updates) == health.BAD:
+            raise typer.Exit(1)
+        return
+    import time as _time
+    try:
+        while True:
+            console.clear()
+            show_health(s, updates)
+            for label, spark in health.sparklines(s).items():
+                console.print(Text(f"{label:<16}{spark}"))
+            console.print(Text("Ctrl+C to leave."), style="dim")
+            _time.sleep(5)
+    except KeyboardInterrupt:
+        pass
+
+
+@app.command("sysinfo")
+def sysinfo_cmd(show_ip: bool = typer.Option(False, "--show-ip", help="Also show this Mac's Wi-Fi address (hidden mode otherwise keeps it out).")):
+    """This Mac and every server in one place: system, CPU, RAM, disk, power, Java, tmux, Docker, mc version, join addresses."""
+    if console.is_terminal:
+        with circle_status("Gathering system information..."):
+            lines = health.sysinfo_lines(all_servers(), show_ip)
+    else:
+        lines = health.sysinfo_lines(all_servers(), show_ip)
+    for line in lines:
+        console.print(Text(line), soft_wrap=True)
+
+
+@app.command("tune")
+def tune_cmd(apply: bool = typer.Option(False, "--apply", help="Install the missing mods (the world is backed up first if one works on chunk data)."),
+             prerelease: bool = typer.Option(False, "--prerelease", help="With --apply: also accept alpha and beta builds (C2ME is often one).")):
+    """Check the speed mods (chunks, game logic, memory, many players) and the Mac, and install the missing mods with --apply."""
+    s = one()
+    if prerelease and not apply:
+        die("--prerelease goes with --apply.")
+    console.print(f"Speed for '{s.name}' ({s.label})", markup=False, style="bold cyan")
+    if apply:
+        if console.is_terminal:
+            with circle_status(f"Applying speed mods for '{s.name}'..."):
+                done, left = tune.apply(s, prerelease)
+        else:
+            done, left = tune.apply(s, prerelease)
+        for title, why in left:
+            console.print(f"[!] {title} left out: {why}", markup=False, style="yellow")
+        if done:
+            bad = moddoctor.problems(moddoctor.check(s))
+            if bad:
+                console.print(f"[!] {len(bad)} mod problem(s) after the install, e.g. {bad[0].message}  ->  mc -s {s.name} mods doctor --fix",
+                              markup=False, style="yellow")
+            _restart_hint(s)
+    if console.is_terminal and not apply:
+        with circle_status(f"Analyzing speed & booster mods for '{s.name}'..."):
+            check_res = tune.check(s)
+    else:
+        check_res = tune.check(s)
+    for style, text in tune.lines(s, check_res):
+        console.print(text, markup=False, style=style or None)
+    if not apply and check_res.missing:
+        console.print(f"\nInstall what is missing: mc -s {s.name} tune --apply", markup=False)
+
+
+pregen_app = typer.Typer(help="Make the land around spawn ahead of time with Chunky, so exploring new terrain isn't slow.", no_args_is_help=True)
+app.add_typer(pregen_app, name="pregen")
+
+
+@pregen_app.command("start")
+def pregen_start(radius: int = typer.Option(pregen.DEFAULT_RADIUS, "--radius", help=f"Blocks from spawn in every direction ({pregen.MIN_RADIUS} to {pregen.MAX_RADIUS}).")):
+    """Pre-generate the world around spawn (installs Chunky first if it is missing)."""
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Checking Chunky & starting pre-generation on '{s.name}'..."):
+            ensured = pregen.ensure(s)
+    else:
+        ensured = pregen.ensure(s)
+    if not ensured:
+        if s.up():
+            _restart_hint(s)
+            console.print(f"Then run this again: mc -s {s.name} pregen start --radius {radius}", markup=False)
+        else:
+            console.print(f"Chunky is installed. Start the server, then run this again: mc -s {s.name} start", markup=False)
+        return
+    console.print(pregen.start(s, radius), markup=False)
+    console.print(f"It runs on its own, using the CPU: best while nobody plays. Follow it: mc -s {s.name} pregen status", markup=False)
+
+
+@pregen_app.command("status")
+def pregen_status():
+    """How far the pre-generation has got."""
+    console.print(pregen.status(one()), markup=False)
+
+
+@pregen_app.command("pause")
+def pregen_pause():
+    """Pause the pre-generation (continue it with: pregen resume)."""
+    console.print(pregen.pause(one()), markup=False)
+
+
+@pregen_app.command("resume")
+def pregen_resume():
+    """Carry on with a paused pre-generation."""
+    console.print(pregen.resume(one()), markup=False)
+
+
+@pregen_app.command("cancel")
+def pregen_cancel():
+    """Stop the pre-generation for good (what is made so far stays)."""
+    console.print(pregen.cancel(one()), markup=False)
 
 
 @app.command()
@@ -1260,7 +2431,11 @@ def speedtest(samples: int = typer.Option(8, "-n", "--samples", min=1, max=60, h
     if players_only:
         s.require_up()
         return console.print("\n".join(speed.format_players(speed.players_latency(s))), markup=False, highlight=False)
-    report = speed.run(s, samples, internet, say=lambda text: console.print(f"[dim]{text}[/]"))
+    if console.is_terminal:
+        with circle_status("Running latency speedtest..."):
+            report = speed.run(s, samples, internet, say=lambda text: None)
+    else:
+        report = speed.run(s, samples, internet, say=lambda text: console.print(f"[dim]{text}[/]"))
     console.print("\n" + speed.format_report(report), markup=False, highlight=False)
 
 
@@ -1280,12 +2455,25 @@ def share_default(ctx: typer.Context,
         console.print(f"{GOOD} Copied to clipboard.")
 
 
+@app.command("private")
+def private_cmd():
+    """Hide this Mac: friends join only through the internet address (the same as: mc share mode hidden)."""
+    share_mode("hidden")
+
+
+@app.command("lan")
+def lan_cmd():
+    """Let friends on your Wi-Fi join by a name, not the number (the same as: mc share mode local)."""
+    share_mode("local")
+
+
 @share_app.command("mode")
 def share_mode(choice: Optional[str] = typer.Argument(None, metavar="[hidden|local]")):
     """Show or choose how friends find your server: hidden (only the Docker VPN address) or local (a name, not the number)."""
     if choice is None:
         current = sharing.mode()
-        console.print(f"Share mode: {current or 'not chosen (the invite shows this Mac\'s Wi-Fi address)'}", markup=False)
+        fallback = "not chosen (the invite shows this Mac's Wi-Fi address)"
+        console.print(f"Share mode: {current or fallback}", markup=False)
         for name, text in sharing.MODES.items():
             console.print(f"  {name:<7}{text}", markup=False)
         return console.print("Choose one: mc share mode hidden|local", markup=False)
@@ -1303,6 +2491,82 @@ def tunnel_removed():
 
 
 # ---------- game features ----------
+@app.command("do")
+def do_cmd(action: Optional[str] = typer.Argument(None, autocompletion=complete_actions, help="What to do. Without it, every action is listed."),
+           words: Optional[List[str]] = typer.Argument(None, help="Its details, e.g. a player name."),
+           yes: bool = typer.Option(False, "--yes", "-y", help="Don't ask before an action that cannot be undone.")):
+    """Do one admin thing: mc do heal Steve, mc do day, mc do count-entities. Without an action, lists them all."""
+    if action is None:
+        for group in admin_actions.GROUPS:
+            console.print(Text(group), style="bold cyan")
+            for a in (a for a in admin_actions.ACTIONS if a.group == group):
+                console.print(Text(f"  {admin_actions.usage(a)[6:]:<34}{a.label}" + ("  (asks first)" if a.danger else "")), soft_wrap=True)
+        return
+    chosen = admin_actions.BY_KEY.get(action)
+    if chosen is None:
+        die(f"No action '{action}'. See them all: mc do")
+    s = one()
+    words = list(words or [])
+    for p in chosen.params[len(words):]:                       # whatever was left out is asked for, where somebody can answer
+        if p.default is not None or not interactive():
+            continue
+        if p.kind == "player":
+            online = players.online(s)
+            words.append(pick_one("Players online", online, str, "Who? Give a player name.") if online else typer.prompt(p.label))
+        else:
+            words.append(typer.prompt(p.label + (f" ({', '.join(p.choices)})" if p.choices else "")))
+    admin_actions.values_for(chosen, words)                  # everything is checked before anybody is asked to confirm
+    if chosen.danger and not yes:
+        typer.confirm(f"{chosen.danger} Do it on '{s.name}'?", abort=True)
+    if console.is_terminal:
+        with circle_status(f"Running {chosen.label.lower()} on '{s.name}'..."):
+            admin_actions.run(s, action, words)
+    else:
+        admin_actions.run(s, action, words)
+
+
+@app.command("chat")
+def chat_cmd(search: Optional[str] = typer.Option(None, "--search", help="Look for a word in the chat of the current and the older logs."),
+             since: Optional[str] = typer.Option(None, "--since", help="With --search: only this far back (30m, 12h, 2d, 1w)."),
+             limit: int = typer.Option(200, "--limit", help="With --search: at most this many lines (the newest)."),
+             send: Optional[str] = typer.Option(None, "--send", help="Say something in the game as [Admin] and leave."),
+             talk: bool = typer.Option(False, "--talk", help="Follow the chat and send what you type.")):
+    """The chat on its own: follow it live (Ctrl+C leaves), search the old logs (--search), or say something (--send, --talk)."""
+    s = one()
+    if search is not None:
+        rows = chat.search(s, search, since, max(1, limit))
+        for when, name, text in rows:
+            console.print(Text(f"{when:%Y-%m-%d %H:%M}  <{name}> {text}"), soft_wrap=True)
+        return console.print(Text(f"{len(rows)} line(s)." if rows else "Nothing found."), style="dim")
+    if send is not None:
+        return console.print(Text(chat.send(s, send)), soft_wrap=True)
+    style = {"chat": "", "join": "green", "leave": "dim"}
+
+    def show(when, kind, text):
+        console.print(Text(f"[{when}] {text}"), style=style.get(kind, ""), soft_wrap=True)
+    for row in chat.recent(s):
+        show(*row)
+    console.print(Text("Following the chat" + (" (type to talk; an empty line or Ctrl+D leaves)" if talk else " (Ctrl+C leaves)")), style="dim")
+    try:
+        if not talk:
+            return chat.follow(s, show)
+        import threading
+        done = threading.Event()
+        threading.Thread(target=chat.follow, args=(s, show, done.is_set), daemon=True).start()
+        try:
+            while True:
+                line = input("")
+                if not line.strip():
+                    break
+                chat.send(s, line)
+        except EOFError:
+            pass
+        finally:
+            done.set()
+    except KeyboardInterrupt:
+        pass
+
+
 game_app = typer.Typer(help="In-game helpers: time, weather, modes, teleports, items, border, who's where, stats, feed.")
 app.add_typer(game_app, name="game")
 
@@ -1401,7 +2665,7 @@ def game_feed(lines: int = typer.Argument(25)):
     if not events:
         return console.print("Nothing yet.")
     for when, kind, text in events:
-        console.print(f"[dim]{when}[/] [{FEED_STYLE[kind]}]{text}[/]", markup=True, highlight=False)
+        console.print(f"[dim]{escape(str(when))}[/] [{FEED_STYLE[kind]}]{escape(text)}[/]", markup=True, highlight=False)     # chat can hold [x]
 
 
 @game_app.command("info")
@@ -1435,7 +2699,11 @@ def vpn_default(ctx: typer.Context):
 @vpn_app.command("status")
 def vpn_status():
     """Show the VPN, the forwarder, the internet address and what is wrong (same as plain `mc vpn`)."""
-    st = vpn.status()
+    if console.is_terminal:
+        with circle_status("Checking VPN status..."):
+            st = vpn.status()
+    else:
+        st = vpn.status()
     if not st["docker"]:
         return console.print("[yellow]![/] Docker isn't running (or isn't installed).")
     if not st["configured"]:
@@ -1453,12 +2721,19 @@ def vpn_status():
         if note := vpn.server_down_note():
             console.print(Text("! " + note, style="yellow"))
     elif st["containers"][vpn.VPN] == "running":
-        console.print(f"[yellow]![/] {vpn.NEED_NATPMP}")
-        console.print("gluetun said:" + ("" if (clues := vpn.forward_clues()) else " nothing about port forwarding (mc vpn logs vpn)"),
-                      markup=False)
-        for line in clues:
-            console.print("  " + line, markup=False)
-        console.print("Check the whole path with: mc vpn test", markup=False)
+        if st.get("vpn_health") == "healthy":
+            console.print(f"[yellow]![/] {vpn.NEED_NATPMP}")
+            console.print("gluetun said:" + ("" if (clues := vpn.forward_clues()) else " nothing about port forwarding (mc vpn logs vpn)"),
+                          markup=False)
+            for line in clues:
+                console.print("  " + line, markup=False)
+            console.print("Check the whole path with: mc vpn test", markup=False)
+        else:
+            if not platform.vpn_active():
+                console.print("[yellow]![/] The VPN cannot connect because plain WireGuard UDP is blocked on this network.\n"
+                              "    Turn on Proton VPN on this Mac (enable 'Allow LAN connections' in its settings), then: mc vpn fix", markup=False)
+            else:
+                console.print(f"[yellow]![/] The VPN isn't healthy ({st.get('vpn_health')}). See: mc vpn logs vpn\n    Repair it: mc vpn fix", markup=False)
     if st["containers"][vpn.VPN] == "running":
         console.print(f"Sign-in proxy {state_text('running' if st.get('proxy_up') else 'stopped')} "
                       f"({vpn.PROXY_HOST}:{vpn.PROXY_PORT}; launcher settings: mc vpn proxy)")
@@ -1471,9 +2746,25 @@ def vpn_setup(key: Optional[str] = typer.Option(None, "--key", help="ProtonVPN W
               country: Optional[str] = typer.Option(None, "--country", help="Exit country (needs P2P servers; paid plan). "
                                                     "Default: the saved one, else Proton picks. 'any' clears it."),
               city: Optional[str] = typer.Option(None, "--city", help="Exit city inside that country, e.g. Amsterdam: a nearer "
-                                                 "city means less lag. 'any' clears it.")):
+                                                 "city means less lag. 'any' clears it."),
+              openvpn: bool = typer.Option(False, "--openvpn", help="Connect the container with OpenVPN over TCP instead of WireGuard: "
+                                           "gets through a managed Wi-Fi that drops WireGuard, so this Mac needs no Proton VPN."),
+              user: Optional[str] = typer.Option(None, "--user", help="With --openvpn: Proton's OpenVPN user name (asked if missing)."),
+              password: Optional[str] = typer.Option(None, "--password", help="With --openvpn: Proton's OpenVPN password "
+                                                     "(asked, hidden, if missing; a typed one stays in your shell history).")):
     """Save your ProtonVPN WireGuard key (made with NAT-PMP / Port Forwarding ticked) and turn the Docker VPN on.
-    With a key already saved, `--country` / `--city` alone just change where the VPN exits."""
+    With a key already saved, `--country` / `--city` alone just change where the VPN exits. `--openvpn` uses Proton's OpenVPN
+    login (account.proton.me -> VPN -> OpenVPN / IKEv2) over TCP instead, for a firewall that blocks WireGuard."""
+    if openvpn or user is not None or password is not None:
+        if user is None:
+            user = typer.prompt("Proton OpenVPN user name (account.proton.me -> VPN -> OpenVPN / IKEv2)")
+        if password is None:
+            password = typer.prompt("Proton OpenVPN password", hide_input=True)
+        if country is None and not vpn.place()[0]:
+            country = typer.prompt("Exit country, near your friends for less lag (e.g. Netherlands; empty = Proton picks)",
+                                   default="", show_default=False)
+        vpn.setup_openvpn(user, password, country, city)
+        return
     if key is None and vpn.configured() and (country or city is not None):
         vpn.set_place(country, city)
         return
@@ -1490,13 +2781,30 @@ def vpn_start(): vpn.start()
 
 
 @vpn_app.command("stop")
-def vpn_stop(): vpn.stop()
+def vpn_stop(
+    target: Optional[str] = typer.Argument(
+        None,
+        help="Pass 'all' to stop all running servers/worlds as well as the VPN.",
+        autocompletion=lambda: ["all"]
+    ),
+    all_flag: bool = typer.Option(False, "--all", "-a", help="Stop all running servers/worlds as well as the VPN.")
+):
+    """Stop the VPN stack, or pass 'all' to stop all running worlds and the VPN: mc vpn stop all."""
+    target_clean = (target or "").strip().lower()
+    stop_all = all_flag or target_clean in ("all", "worlds")
+    if target is not None and target_clean not in ("all", "worlds"):
+        die(f"Unknown target '{target}'. Use 'mc vpn stop' to stop only the VPN, or 'mc vpn stop all' to stop all servers and the VPN.")
+    vpn.stop(stop_all=stop_all)
 
 
 @vpn_app.command("address")
 def vpn_address():
     """Show (and copy) the address friends use to join from the internet."""
-    addr = vpn.public_address(live=True)
+    if console.is_terminal:
+        with circle_status("Checking public address..."):
+            addr = vpn.public_address(live=True)
+    else:
+        addr = vpn.public_address(live=True)
     if not addr:
         die("No internet address yet. Is the VPN running with port forwarding? See: mc vpn")
     console.print(f"{addr}  -> '{vpn.forward_server()}'", markup=False)
@@ -1545,10 +2853,32 @@ def print_trace(steps, stop_line=True):
     return broken
 
 
-@app.command("fix")
-def fix_cmd(no_start: bool = typer.Option(False, "--no-start", help="Don't start the server the internet address leads to when it is stopped.")):
-    """Repair everything mc can, in order: Docker, servers, share mode, the internet path, voice chat. Safe to run any time."""
-    steps = repair.run(start_servers=not no_start, say=lambda m: console.print(Text(m)))
+fix_app = typer.Typer(help="Repair everything mc can, in order: Docker, servers, share mode, the internet path, voice chat. Safe to run any time. Also: mc fix all (and the mods), mc fix auto on|off (the agent does the mods by itself).")
+app.add_typer(fix_app, name="fix")
+NO_START_HELP = "Don't start the server the internet address leads to when it is stopped."
+
+
+def _call_with_step(fn, *args, on_step=None, **kwargs):
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+        if "on_step" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kwargs["on_step"] = on_step
+    except Exception:
+        pass
+    return fn(*args, **kwargs)
+
+
+def do_fix(no_start, mods):
+    core.batch_start("Repairing system", total=8, status="Checking Docker & servers...")
+    curr = [0]
+    def _on_step(msg):
+        curr[0] += 1
+        core.batch_update(completed=curr[0], status=msg)
+    try:
+        steps = _call_with_step(repair.run, start_servers=not no_start, say=lambda m: core.batch_print(Text(m)), fix_mods=mods, on_step=_on_step)
+    finally:
+        core.batch_finish(status="Repairs complete")
     broken = print_trace(steps, stop_line=False)
     todo = [st for st in steps if st.ok is False]
     if todo:
@@ -1561,10 +2891,50 @@ def fix_cmd(no_start: bool = typer.Option(False, "--no-start", help="Don't start
     return broken
 
 
+@fix_app.callback(invoke_without_command=True)
+def fix_cmd(ctx: typer.Context, no_start: bool = typer.Option(False, "--no-start", help=NO_START_HELP)):
+    """Repair everything mc can, in order: Docker, servers, share mode, the internet path, voice chat. Safe to run any time."""
+    if ctx.invoked_subcommand is None:
+        do_fix(no_start, mods=False)
+
+
+@fix_app.command("all")
+def fix_all(no_start: bool = typer.Option(False, "--no-start", help=NO_START_HELP)):
+    """Everything `mc fix` does, plus the mods of every stopped server: missing libraries installed, old mods updated, junk moved to backups/."""
+    do_fix(no_start, mods=True)
+
+
+@fix_app.command("auto")
+def fix_auto(state: Optional[str] = typer.Argument(None, metavar="[on|off]", help="on or off. Without it: show the setting.")):
+    """Let the background agent repair the mods of stopped servers by itself (every 30 minutes). Off unless you turn it on."""
+    from . import agent
+    if state is None:
+        on = repair.auto_enabled()
+        console.print(f"Automatic repair is {'on' if on else 'off'}." + ("" if on else " Turn it on with: mc fix auto on"), markup=False)
+        if on and not agent.agent_installed():
+            console.print(Text("It needs the background agent: mc agent install"), style="yellow")
+        return
+    if state not in ("on", "off"):
+        die("Use: mc fix auto on   or   mc fix auto off")
+    core.save_setting("auto_fix", state == "on")
+    console.print(f"{GOOD} Automatic repair {state}." + ("  The agent checks stopped servers' mods every 30 minutes; see what it did: mc events" if state == "on" else ""))
+    if state == "on" and not agent.agent_installed():
+        console.print(Text("It needs the background agent: mc agent install"), style="yellow")
+
+
 @vpn_app.command("test")
 def vpn_test():
     """Check every hop of the internet path (VPN, forwarded port, redirect, forwarder, server) and show where it stops."""
-    if print_trace(vpn.trace()):
+    core.batch_start("Testing internet path", total=12, status="Checking Docker & VPN...")
+    curr = [0]
+    def _on_step(msg):
+        curr[0] += 1
+        core.batch_update(completed=curr[0], status=msg)
+    try:
+        steps = _call_with_step(vpn.trace, on_step=_on_step)
+    finally:
+        core.batch_finish(status="Trace complete")
+    if print_trace(steps):
         raise typer.Exit(1)
     console.print(Text("Every hop answers. If a friend still can't join, send me this output and `mc logs 30` from the moment they try."),
                   soft_wrap=True)
@@ -1573,7 +2943,15 @@ def vpn_test():
 @vpn_app.command("fix")
 def vpn_fix(start_server: bool = typer.Option(False, "--start-server", help="Also start the server the address leads to if it is stopped.")):
     """Check the internet path and repair it: recreates the VPN when the tunnel, port or forwarder is bad (the address changes), then checks again."""
-    steps, actions = vpn.fix(start_servers=start_server, say=lambda m: console.print(Text(m)))
+    core.batch_start("Repairing internet path", total=12, status="Checking internet path...")
+    curr = [0]
+    def _on_step(msg):
+        curr[0] += 1
+        core.batch_update(completed=curr[0], status=msg)
+    try:
+        steps, actions = _call_with_step(vpn.fix, start_servers=start_server, say=lambda m: core.batch_print(Text(m)), on_step=_on_step)
+    finally:
+        core.batch_finish(status="Repair complete")
     broken = print_trace(steps)
     for a in actions:
         console.print(Text("Did: " + a))
@@ -1593,7 +2971,8 @@ def vpn_fix(start_server: bool = typer.Option(False, "--start-server", help="Als
 def vpn_voice(restart: bool = typer.Option(False, "--restart", help="Restart a running server now (players are warned 15 seconds ahead) "
                                                                    "so Simple Voice Chat reads its new address.")):
     """Simple Voice Chat through the internet address: where audio goes and the address players are given. Rewrites it when it is stale."""
-    mods = voice.servers_using_voice()
+    with circle_status("Checking Simple Voice Chat..."):
+        mods = voice.servers_using_voice()
     if not mods:
         return console.print(Text("No server has Simple Voice Chat installed."))
     for s in mods:
@@ -1662,13 +3041,15 @@ def llm_default(ctx: typer.Context):
 @llm_app.command("start")
 def llm_start():
     """Start the model container (first time: downloads its image and the model, about 1 GB)."""
-    llm.start()
+    with circle_status("Starting local AI model container..."):
+        llm.start()
 
 
 @llm_app.command("stop")
 def llm_stop():
     """Stop it. Downloaded models stay in the Docker volume."""
-    llm.stop()
+    with circle_status("Stopping local AI model container..."):
+        llm.stop()
 
 
 @llm_app.command("model")
@@ -1695,8 +3076,8 @@ app.add_typer(net_app, name="net")
 @net_app.command("auth")
 def net_auth():
     """Which Minecraft/Microsoft sign-in servers this network lets through, straight and via the Docker VPN proxy."""
-    console.print("Testing the sign-in servers (a few seconds)...", markup=False)
-    checks = network.auth_checks()
+    with circle_status("Testing sign-in servers (straight & via VPN proxy)..."):
+        checks = network.auth_checks()
     group = None
     for c in checks:
         if c.group != group:
@@ -1708,30 +3089,61 @@ def net_auth():
 
 
 @app.command("cat")
-def cat_cmd(setting_: Optional[str] = typer.Argument(None, metavar="[on|off]")):
-    """Show a cat. `mc cat off` / `mc cat on` turns the occasional cats after commands off/on."""
+def cat_cmd(setting_: Optional[str] = typer.Argument(None, metavar="[on|off|all|often|always|normal|MOOD|AVATAR|N]")):
+    """Show a cat. `mc cat off` / `mc cat on` turns the occasional cats after commands off/on; `mc cat often` / `mc cat always`
+    makes them appear much more frequently; `mc cat all` is a gallery of every avatar and mood; `mc cat sleepy` / `mc cat pirate` pick a mood or an avatar."""
     if setting_ in ("on", "off"):
         cat.set_enabled(setting_ == "on")
         return console.print(f"Cats {setting_}." + (" (:" if setting_ == "on" else ""))
+    if setting_ in ("often", "more"):
+        cat.set_chance(0.5)
+        return console.print("Cats set to appear often (50% of commands). (:")
+    if setting_ == "always":
+        cat.set_chance(1.0)
+        return console.print("Cats set to appear after every command (100%). (:")
+    if setting_ in ("normal", "default"):
+        cat.set_chance(cat.CHANCE)
+        return console.print("Cats set to normal frequency (18% of commands). (:")
+    if setting_ and setting_.isdigit():
+        count = min(max(int(setting_), 1), 20)
+        for i in range(count):
+            if i > 0:
+                console.print()
+            cat.show(console)
+        return
+    if setting_ == "all":
+        return cat.gallery(console)
+    if setting_ in cat.EMOTIONS:
+        return cat.show(console, (setting_,))
+    if setting_ in cat.AVATARS:
+        return cat.show(console, avatar=setting_)
+    if setting_:
+        die(f"No such cat. Moods: {', '.join(cat.MOODS)}. Avatars: {', '.join(cat.AVATARS)}.")
     cat.show(console)
 
 
 @app.command()
 def up():
     """Start server(s) + the Docker VPN (internet play) when it's set up."""
-    each(servers.start)
+    failed = start_each(targets(True))
     if vpn.enabled():
         vpn.start()
     else:
         console.print("[dim]Internet play is off (LAN works). Turn it on with: mc vpn setup[/]")
+    if failed:
+        die("Not everything started. " + " | ".join(failed))
 
 
 @app.command()
-def down():
+def down(which: Optional[str] = which_arg(),
+         force: bool = typer.Option(False, "--force", "-f", help=FORCE_HELP)):
     """Stop server(s); stops the Docker VPN when nothing else is running."""
-    each(servers.stop)
+    pick(which)
+    failed = stop_each(targets(True), force=force)
     if vpn.enabled() and not any(s.up() for s in all_servers()):
         vpn.stop()
+    if failed:
+        die("Not everything stopped. " + " | ".join(failed))
 
 
 # ---------- automation ----------
@@ -1746,18 +3158,24 @@ def agent_default(ctx: typer.Context):
         age = agent.heartbeat_age()
         if not agent.agent_installed():
             console.print("[yellow]![/] Agent not installed. Turn it on with: [bold]mc agent install[/]")
-        elif age is not None and age < agent.TICK * 3:
+        elif age is not None and age < agent.STALE_AFTER:
             console.print(f"{GOOD} Agent running (last check {age:.0f}s ago).")
         else:
             exit_code = agent.launchd_last_exit()
             extra = f" (launchd last exit code {exit_code})" if exit_code else ""
             console.print(f"[yellow]![/] Agent installed but not checking in{extra}. See: mc agent logs")
+        hours = agent.hold_hours()
+        if hours is not None:
+            console.print(f"[yellow]![/] Development hold is on ({hours:.1f} h): the agent keeps running old code when mcctl changes. "
+                          "Apply the changes: [bold]mc agent reload[/]; end the hold: [bold]mc agent hold off[/]")
         if agent.legacy_installed():
             console.print("[yellow]![/] The agent is installed under its earlier name. Move it to the current one: [bold]mc agent install[/]")
         for s in all_servers():
             inst = s.inst
             bits = [b for b, on in (("autostart", inst.autostart), ("keep-alive", inst.keep_alive)) if on]
             bits += agent.describe(inst.schedules)
+            if inst.idle_stop:
+                bits.append(f"stop after {inst.idle_stop} min empty")
             console.print(f"  {s.name}: {', '.join(bits) or 'nothing automated'}")
         console.print(f"  notifications: crashes {'on' if core.setting('notifications', True) else 'off'}, "
                       f"player joins {'on' if core.setting('notify_joins', False) else 'off'}")
@@ -1777,11 +3195,91 @@ def agent_uninstall():
     agent.uninstall()
 
 
+@agent_app.command("hold")
+def agent_hold(state: str = typer.Argument(..., help="on or off")):
+    """Development switch: while on, the agent keeps running when mcctl's code changes (it used to restart on every save)."""
+    from . import agent
+    if state not in ("on", "off"):
+        die("Say: mc agent hold on  or  mc agent hold off")
+    agent.set_hold(state == "on")
+
+
+@agent_app.command("reload")
+def agent_reload():
+    """Restart the agent now so it runs the current code (after a hold)."""
+    from . import agent
+    agent.reload()
+
+
 @agent_app.command("run", hidden=True)
 def agent_run():
     """Run the agent loop in the foreground (launchd uses this)."""
     from . import agent
     agent.run_forever()
+
+
+menubar_app = typer.Typer(help="Menu bar icon (macOS): servers, Docker, VPN and players in a small popover.")
+app.add_typer(menubar_app, name="menubar")
+
+
+@menubar_app.callback(invoke_without_command=True)
+def menubar_default(ctx: typer.Context, stay: bool = typer.Option(False, "--stay", help="Keep the icon even when no server is running.")):
+    """Show the icon now. It also appears by itself when a server or the VPN starts, and leaves when both are off."""
+    if ctx.invoked_subcommand is None:
+        from . import menubar
+        menubar.start(stay)
+
+
+@menubar_app.command("run", hidden=True)
+def menubar_run(stay: bool = typer.Option(False, "--stay")):
+    """Run the icon in the foreground (what starting a server launches)."""
+    from . import menubar
+    menubar.run(stay)
+
+
+@menubar_app.command("status")
+def menubar_status():
+    """Is the icon running, and where did it put itself on the screen."""
+    from . import menubar
+    menubar.status()
+
+
+@menubar_app.command("preview")
+def menubar_preview():
+    """Draw the icon and every page into PNG files (logs/menubar-preview) to see how it really looks."""
+    from . import menubar
+    menubar.preview()
+
+
+@menubar_app.command("restart")
+def menubar_restart(stay: bool = typer.Option(False, "--stay", help="Keep the icon even when nothing is running.")):
+    """Take the icon away and show it again, on the newest code."""
+    from . import menubar
+    menubar.restart(stay)
+
+
+@menubar_app.command("stop")
+def menubar_stop():
+    """Take the icon away now (servers keep running)."""
+    from . import menubar
+    ok_ = menubar.stop()
+    console.print(f"{GOOD} Menu bar icon stopped." if ok_ else "The menu bar icon isn't running.")
+
+
+@menubar_app.command("on")
+def menubar_on():
+    """Show the icon whenever a server starts (the default)."""
+    core.save_setting("menubar", True)
+    console.print(f"{GOOD} The menu bar icon will show up whenever a server starts.")
+
+
+@menubar_app.command("off")
+def menubar_off():
+    """Never show the icon by itself (mc menubar still works)."""
+    from . import menubar
+    core.save_setting("menubar", False)
+    menubar.stop()
+    console.print(f"{GOOD} The menu bar icon won't show up by itself. Show it when you want: mc menubar")
 
 
 @agent_app.command("logs")
@@ -1794,6 +3292,17 @@ def agent_logs(follow: bool = typer.Option(False, "-f", "--follow")):
         platform.tail_file(agent.LOG_FILE, lines=40, follow=follow)
         return
     os.execv("/usr/bin/tail", ["tail", "-n", "40"] + (["-f"] if follow else []) + [str(agent.LOG_FILE)])
+
+
+@agent_app.command("changes")
+def agent_changes(lines: int = typer.Option(30, "-n", "--lines", help="Number of change lines to show.")):
+    """Show what the background agent has changed and why."""
+    from . import agent
+    if not agent.CHANGES_LOG.exists() or agent.CHANGES_LOG.stat().st_size == 0:
+        console.print("No agent changes recorded yet.")
+        return
+    for line in agent.CHANGES_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]:
+        console.print(line, markup=False)
 
 
 @agent_app.command("notify")
@@ -1852,17 +3361,22 @@ def remote_add(name: str, target: str = typer.Argument(..., help="user@host"),
 
 
 @remote_app.command("remove")
-def remote_remove(name: str):
-    """Forget a remote (touches nothing on it)."""
+def remote_remove(name: Optional[str] = typer.Argument(None, autocompletion=complete_remotes)):
+    """Forget a remote (touches nothing on it). Without a name, pick one from the list."""
     from . import remote
-    remote.remove(name)
+    remote.remove(name or pick_one("Remotes", remote.load(), str, "Which remote? See: mc remote"))
 
 
 @remote_app.command("setup")
-def remote_setup(name: str):
-    """Install mc itself on the remote (copies the tool only, no worlds)."""
+def remote_setup(name: Optional[str] = typer.Argument(None, autocompletion=complete_remotes)):
+    """Install mc itself on the remote (copies the tool only, no worlds). Without a name, pick one from the list."""
     from . import remote
-    remote.setup(name)
+    target = name or pick_one("Remotes", remote.load(), str, "Which remote? See: mc remote")
+    if console.is_terminal:
+        with circle_status(f"Setting up mc on remote '{target}'..."):
+            remote.setup(target)
+    else:
+        remote.setup(target)
 
 
 @app.command()
@@ -1870,7 +3384,23 @@ def deploy(remote_name: str = typer.Argument(..., metavar="REMOTE", help="A save
            start: bool = typer.Option(False, "--start", help="Start it on the remote afterwards.")):
     """Copy a stopped server to a remote with rsync (never deletes anything remotely)."""
     from . import remote
-    remote.deploy(one(), remote_name, start=start)
+    s = one()
+    if console.is_terminal:
+        with circle_status(f"Deploying '{s.name}' to remote '{remote_name}'..."):
+            remote.deploy(s, remote_name, start=start)
+    else:
+        remote.deploy(s, remote_name, start=start)
+
+
+# ---------- tool-wide config ----------
+config_app = typer.Typer(help="Tool-wide settings (CurseForge API key, etc.).")
+app.add_typer(config_app, name="config")
+
+
+@config_app.command("curseforge-key")
+def config_cf_key(key: Optional[str] = typer.Argument(None, help="CurseForge API key from console.curseforge.com, or 'clear' to remove.")):
+    """Set, view or clear the CurseForge API key (stored securely in .mc-settings.json with 0600 permissions)."""
+    mods_curseforge_key(key)
 
 
 # ---------- dashboard ----------
@@ -1908,6 +3438,37 @@ def pop_remote_flag(argv):
     return None, argv
 
 
+HELP_PANELS = {
+    "Server": "start stop restart kill up down status servers create clone delete rename use set ram info cancel upgrade versions loaders runtime dash",
+    "Console & Chat": "console chat cmd say tell logs crash events",
+    "Players": "players player op deop kick ban unban ban-ip unban-ip bans whitelist blocklist access password cracked",
+    "Game": "game do fly pregen",
+    "Mods & Datapacks": "mods datapack pack tune config",
+    "Worlds & Backups": "world backup",
+    "Health": "health doctor fix res sysinfo support speedtest alerts",
+    "Network & VPN": "vpn net share private lan",
+    "Automation": "agent schedule menubar llm",
+    "Remote": "remote deploy",
+    "Help & Commands": "help commands",
+}
+PANEL_OF = {name: panel for panel, names in HELP_PANELS.items() for name in names.split()}
+
+
+def group_help():
+    """Sort `mc --help` into panels (Server, Players, Health, ...) instead of one long list. Anything not listed lands in Misc."""
+    for info in app.registered_commands:
+        name = info.name or info.callback.__name__.replace("_", "-")
+        info.rich_help_panel = PANEL_OF.get(name, "Misc")
+    for info in app.registered_groups:
+        info.rich_help_panel = PANEL_OF.get(info.name, "Misc")
+    order = {panel: i for i, panel in enumerate([*HELP_PANELS, "Misc"])}      # the panels in the order above; within one, definition order stays
+    app.registered_commands.sort(key=lambda c: order[c.rich_help_panel])
+    app.registered_groups.sort(key=lambda g: order[g.rich_help_panel])
+
+
+group_help()
+
+
 def run(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not os.environ.get("_MC_COMPLETE"):
@@ -1930,7 +3491,8 @@ def run(argv=None):
 def handle_error(e, argv):
     """What `mc` shows (and where it keeps the details) for an error that escaped a command. Always exits."""
     if isinstance(e, Fail):
-        console.print(f"{FAIL} {e}")
+        core.log_line("fail", e)
+        console.print(f"{FAIL} {escape(str(e))}")
         sys.exit(1)
     if isinstance(e, KeyboardInterrupt):
         console.print()
@@ -1938,6 +3500,7 @@ def handle_error(e, argv):
     if isinstance(e, BrokenPipeError):                # `mc ... | head`: the reader left, nothing to report
         sys.exit(1)
     path = errlog.record(e, argv)                     # a bug: a short message for the person, the whole traceback in the log
+    core.log_line("bug", f"{type(e).__name__}; see mc-errors.log")
     if os.environ.get("MC_DEBUG"):
         raise e
     console.print(f"{FAIL} Something went wrong: " + escape(f"{type(e).__name__}: {e}"))

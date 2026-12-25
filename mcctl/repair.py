@@ -8,22 +8,66 @@ The order matters, each step needs the one before it:
   3. Share mode: a name published again in local mode; a running server that needs a restart for the mode is reported, not restarted.
   4. The internet path: `vpn.fix` (trace, recreate the VPN, trace again).
   5. Voice chat: its address follows the internet address (`voice.maintain`).
-  6. Mods: serious problems are counted and pointed at `mc mods doctor` (that can change jars, so it stays a separate, deliberate step).
-Nothing here deletes anything or changes another app's settings.
+  6. Mods: serious problems are counted and pointed at `mc mods doctor` (that can change jars, so plain `mc fix` leaves them to a
+     deliberate step). `mc fix all` is that step: it repairs the mods of every stopped server first (`fix_mods=True`), and with
+     `mc fix auto on` the background agent does it for stopped servers by itself (`auto`, every AUTO_EVERY seconds).
+Nothing here deletes anything or changes another app's settings: jars and configs are only ever moved into backups/.
 """
 from . import container as dk
 from . import modconfig, moddoctor, network, servers, share, voice, vpn
-from .core import Fail, all_servers, default_server_name, info
+from .core import Fail, all_servers, default_server_name, info, setting
+
+AUTO_EVERY = 1800            # seconds between two unattended mod repairs by the agent
 
 
-def run(start_servers=True, say=info):
-    """Returns [vpn.Step]: what was checked, what was done (ok=True), what still needs a person (ok=False) or can't be told (None)."""
+def auto_enabled():
+    return bool(setting("auto_fix", False))
+
+
+def repair_mods(s):
+    """Repair the mods of one STOPPED server: broken configs go aside, then missing libraries are installed, mods built for another
+    version updated and useless jars moved aside (all into backups/). Returns the sentences for what was done. Raises Fail if the server
+    is running or busy."""
+    if s.up():
+        raise Fail(f"'{s.name}' is running; stop it first: mc -s {s.name} stop")
+    did = []
+    with s.op_lock("repairing mods", wait=0):                 # a backup, a start or a person's repair is under way: not now
+        items = modconfig.check(s)
+        if modconfig.problems(items):
+            did += [f"mod config: {line}" for line in modconfig.fix(s, items)]
+        if any(f.action for f in moddoctor.check(s)):         # the cheap file scan first: nothing to do means no network
+            done, _left = moddoctor.fix(s)
+            did += [f"mods: {line}" for line in done]
+    return did
+
+
+def auto(every=None, say=lambda m: None):
+    """The agent's unattended repair (setting `auto_fix`, off unless the person turned it on): the mods of every stopped server.
+    Returns [(server name, what was done)]; a server that is running, busy or has nothing wrong is skipped without a word."""
+    out = []
+    for s in every if every is not None else all_servers():
+        if s.up():
+            continue
+        try:
+            out += [(s.name, line) for line in repair_mods(s)]
+        except Fail:
+            continue                                          # busy, vanilla, or it started meanwhile
+        except Exception as e:                                # noqa: BLE001 - one server's trouble must not stop the others
+            out.append((s.name, f"couldn't repair mods: {type(e).__name__}: {e}"))
+    return out
+
+
+def run(start_servers=True, say=info, fix_mods=False, on_step=None):
+    """Returns [vpn.Step]: what was checked, what was done (ok=True), what still needs a person (ok=False) or can't be told (None).
+    `fix_mods` (mc fix all) also repairs the mods of every stopped server, before any server is started."""
     steps = []
 
     def add(ok, what, detail="", fix=""):
         steps.append(vpn.Step(ok, what, detail, fix))
         return ok
 
+    if on_step:
+        on_step("Checking Docker & servers...")
     every = all_servers()
     if not every:
         add(False, "A server exists", fix="mc create")
@@ -32,9 +76,12 @@ def run(start_servers=True, say=info):
     docker_ok = True
     if uses_docker:
         docker_ok = add(dk.available(), "Docker answers", fix="open Docker Desktop, wait for the whale icon to settle, then run: mc fix")
-    target = vpn.forward_server() if vpn.enabled() else default_server_name()
+    vpn_wanted = vpn.enabled() and (bool(setting("vpn_desired", True)) or (docker_ok and dk.state(vpn.VPN) != "missing"))
+    target = vpn.forward_server() if vpn_wanted else default_server_name()
 
     # 1b. mod configs, before any server starts: a broken one is moved aside (nothing is deleted) so the mod writes a fresh default
+    if on_step:
+        on_step("Checking mod configurations...")
     for s in every:
         try:
             items = modconfig.check(s)
@@ -49,12 +96,39 @@ def run(start_servers=True, say=info):
         except Exception as e:                             # noqa: BLE001 - one unreadable folder must not stop the repair
             add(None, f"Mod config on '{s.name}'", f"couldn't be checked: {type(e).__name__}: {e}")
 
+    # 1c. mc fix all: the mods of every stopped server (a running one is told to stop first)
+    if fix_mods and on_step:
+        on_step("Repairing mods on stopped servers...")
+    handled = set()
+    for s in every if fix_mods else []:
+        try:
+            if not s.loader_info.content or not (moddoctor.problems(moddoctor.check(s)) or modconfig.problems(modconfig.check(s))):
+                continue
+            handled.add(s.name)
+            if s.up():
+                add(None, f"'{s.name}' has mod problems, but it is running", "", f"mc -s {s.name} stop, then: mc fix all")
+                continue
+            lines = repair_mods(s)
+            for line in lines:
+                add(True, f"Mods on '{s.name}': " + line)
+            left = moddoctor.problems(moddoctor.check(s))
+            if left:
+                add(None, f"'{s.name}': {len(left)} mod problem(s) mc can't fix by itself", left[0].message, f"mc -s {s.name} mods doctor")
+            elif not lines:
+                add(True, f"Mods on '{s.name}': nothing needed fixing")
+        except Exception as e:                             # noqa: BLE001 - one server's mods must not stop the repair
+            add(None, f"Mods on '{s.name}'", f"couldn't be repaired: {type(e).__name__}: {e}")
+
     # 2. servers
+    if on_step:
+        on_step("Verifying server states...")
     for s in every:
         if s.docker and not docker_ok:
             continue
         wanted_up = s.inst.desired == "running" or s.state() == "crashed" or (start_servers and s.name == target)
-        if s.up():
+        if s.owner() == "mcserve":
+            add(True, f"Server '{s.name}' is running (managed by mcserve, left alone)")
+        elif s.up():
             add(True, f"Server '{s.name}' is running")
         elif wanted_up:
             say(f"Starting '{s.name}'...")
@@ -65,6 +139,8 @@ def run(start_servers=True, say=info):
                 add(False, f"Server '{s.name}' won't start", str(e), f"mc -s {s.name} crash")
 
     # 3. share mode
+    if on_step:
+        on_step("Checking local share mode...")
     try:
         note = share.bonjour_ensure()
         if note:
@@ -77,7 +153,11 @@ def run(start_servers=True, say=info):
         add(None, "Share mode", f"couldn't be checked: {type(e).__name__}: {e}")
 
     # 4. the internet path
-    if vpn.enabled() and docker_ok:
+    if on_step:
+        on_step("Checking internet path (VPN)...")
+    if vpn.enabled() and not vpn_wanted:
+        add(True, "Internet play (VPN) is stopped", "It was stopped with 'mc vpn stop'. Turn on: mc vpn start")
+    elif vpn_wanted and docker_ok:
         hops, actions = vpn.fix(start_servers=False, say=say)
         for a in actions:
             add(not a.startswith("could not"), "Did: " + a)       # a repair that failed is not a success
@@ -94,7 +174,12 @@ def run(start_servers=True, say=info):
         add(True, "Internet play is off", "friends on your Wi-Fi can still join (mc vpn setup turns it on)")
 
     # 5. voice chat
+    if on_step:
+        on_step("Checking voice chat configurations...")
     for s in voice.servers_using_voice():
+        if s.owner() == "mcserve":
+            add(None, f"Voice chat on '{s.name}'", "skipped: the world is running under mcserve")
+            continue
         try:
             done = voice.maintain(s, log=lambda m: None, settle=0)     # an explicit repair: restart now if nobody is on
         except Exception as e:                             # noqa: BLE001
@@ -104,7 +189,11 @@ def run(start_servers=True, say=info):
         add(True, f"Voice chat on '{s.name}': audio goes {route}", done)
 
     # 6. mods
+    if on_step:
+        on_step("Checking mod health with doctor...")
     for s in every:
+        if s.name in handled:
+            continue
         try:
             bad = moddoctor.problems(moddoctor.check(s))
         except Exception:                                  # noqa: BLE001 - a jar that can't be read isn't a reason to stop

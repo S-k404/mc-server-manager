@@ -149,8 +149,7 @@ def names_by_uuid(s):
 
 
 def _stat_dirs(s):
-    level = s.prop("level-name", "world")
-    return [s.dir / level / "stats"]
+    return [s.world_dir / "stats"]
 
 
 def leaderboard(s, stat="playtime", top=10):
@@ -183,7 +182,7 @@ def player_stats(s, uuid):
                 continue
             for stat, (group, key, _) in STAT_FILES.items():
                 out[stat] = stats.get(group, {}).get(key, 0)
-    adv = s.dir / s.prop("level-name", "world") / "advancements" / f"{uuid}.json"
+    adv = s.world_dir / "advancements" / f"{uuid}.json"
     try:
         data = json.loads(adv.read_text(encoding="utf-8", errors="replace"))
         out["advancements"] = sum(1 for k, v in data.items() if isinstance(v, dict) and v.get("done")
@@ -231,6 +230,12 @@ def classify(line, known):
 TAIL_BYTES = 512 * 1024   # a long-running server's latest.log can be huge; the feed only needs the end
 
 
+# A join or leave line exactly as the server writes it: "[12:34:56] [Server thread/INFO]: Steve joined the game" (Paper:
+# "[12:34:56 INFO]: Steve joined the game"). Anchored on both ends, so chat can't fake one: a chat line has "<name>" after the
+# colon and a /say line has "[Server]". Groups: time, name, "joined" or "left".
+JOIN_LEAVE_RE = re.compile(r"^\[([\d:]+)[^\]]*\][^:\n]*: (\w+) (joined|left) the game\s*$")
+
+
 def tail_text(path, nbytes=TAIL_BYTES):
     """The last `nbytes` of a text file, starting on a line boundary, with LF line ends (Minecraft on Windows writes CRLF)."""
     with open(path, "rb") as f:
@@ -256,7 +261,7 @@ def overview(s):
     from . import players
     data = {"version": s.label, "difficulty": s.prop("difficulty", "?"), "mode": s.prop("gamemode", "?"),
             "hardcore": s.prop("hardcore") == "true", "view": s.prop("view-distance", "?")}
-    world = s.dir / s.prop("level-name", "world")
+    world = s.world_dir
     data["world_mb"] = round(dir_size(world) / 2**20, 1) if world.exists() else 0
     if s.accepting():
         who = players.online(s)

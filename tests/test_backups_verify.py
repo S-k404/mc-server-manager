@@ -120,7 +120,8 @@ def test_push_copies_the_newest_verified_backup_with_rsync(make_server, monkeypa
     remote.add("vps", "me@host.example", path="~/mc")
     calls = []
     monkeypatch.setattr(backups.shutil, "which", lambda x: "/usr/bin/rsync")
-    monkeypatch.setattr(backups.subprocess, "call", lambda argv: calls.append(argv) or 0)
+    kwargs = []
+    monkeypatch.setattr(backups.subprocess, "call", lambda argv, **kw: calls.append(argv) or kwargs.append(kw) or 0)
     with pytest.raises(Fail, match="Say where"):
         backups.push(s)
     assert backups.push(s, "vps") == "world-1.zip"                                   # skips the newer corrupt one
@@ -129,6 +130,8 @@ def test_push_copies_the_newest_verified_backup_with_rsync(make_server, monkeypa
     assert any(a[-1].startswith("mkdir -p ~/mc/backups/") for a in calls if a[0] == "ssh")
     rsync = next(a for a in calls if a[0] == "rsync")
     assert "--delete" not in rsync and rsync[-2].endswith("world-1.zip") and rsync[-1].startswith("me@host.example:")
+    assert "--timeout=120" in rsync                                                  # rsync gives up when nothing moves
+    assert kwargs[calls.index(next(a for a in calls if a[0] == "ssh"))].get("timeout")  # and the ssh mkdir cannot hang for ever
     s.update(backup_push_to="vps")
     assert backups.push(s) == "world-1.zip"
 

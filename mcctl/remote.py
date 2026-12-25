@@ -10,7 +10,9 @@ import subprocess
 from . import core
 from .core import Fail, die, ok
 
-SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+# keep-alives make a dead connection fail in about a minute instead of hanging for the system's TCP timeout
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+RSYNC_IDLE = "--timeout=120"     # rsync gives up when nothing has moved for this many seconds
 
 
 def load():
@@ -75,7 +77,7 @@ def deploy(server, name, start=False):
         raise Fail(f"Stop '{server.name}' first (mc stop) so the world is copied consistently.")
     r = get(name)
     target = f"{dest(r)}:{r['path']}/servers/"
-    cmd = ["rsync", "-az", "--exclude", "logs/", "--exclude", "crash-reports/",
+    cmd = ["rsync", "-az", RSYNC_IDLE, "--exclude", "logs/", "--exclude", "crash-reports/",
            "-e", " ".join(["ssh", *SSH_OPTS, "-p", str(r.get("port", 22))]), str(server.dir), target]
     if subprocess.call(cmd) != 0:
         raise Fail("rsync failed; nothing was removed on either side.")
@@ -97,9 +99,13 @@ def setup(name):
         raise Fail("rsync is required for mc remote setup.")
     r = get(name)
     ssh = " ".join(["ssh", *SSH_OPTS, "-p", str(r.get("port", 22))])
-    if subprocess.call([*ssh_base(r), f"mkdir -p {r['path']}"]) != 0:
+    try:
+        reached = subprocess.call([*ssh_base(r), f"mkdir -p {r['path']}"], timeout=60) == 0
+    except subprocess.TimeoutExpired:
+        reached = False
+    if not reached:
         raise Fail(f"Could not reach {dest(r)} over SSH (key login required).")
-    cmd = ["rsync", "-az", "--exclude", "__pycache__/", "-e", ssh, *[str(core.ROOT / f) for f in CODE_FILES],
+    cmd = ["rsync", "-az", RSYNC_IDLE, "--exclude", "__pycache__/", "-e", ssh, *[str(core.ROOT / f) for f in CODE_FILES],
            f"{dest(r)}:{r['path']}/"]
     if subprocess.call(cmd) != 0:
         raise Fail("rsync failed.")

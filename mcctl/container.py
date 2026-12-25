@@ -34,13 +34,18 @@ def docker_path():
     return path
 
 
-def docker(*args, env=None, input=None, timeout=None):
-    """Run a docker command; returns CompletedProcess (never raises on a non-zero exit)."""
+def docker(*args, env=None, input=None, timeout=60):
+    """Run a docker command; returns CompletedProcess (never raises on a non-zero exit). A command that takes longer than
+    `timeout` seconds (a hung Docker Desktop) is stopped and comes back as exit code 124 with a message, so the agent's loop and
+    the dashboard can't be held up for good; pull and run, which can legitimately be slow, ask for more."""
     path = docker_path()
     if not path:
         die("Docker isn't installed. Install Docker Desktop (or `apt install docker.io` on Linux).")
     full_env = {**os.environ, **env} if env else None
-    return subprocess.run([path, *args], capture_output=True, text=True, env=full_env, input=input, timeout=timeout)
+    try:
+        return subprocess.run([path, *args], capture_output=True, text=True, env=full_env, input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([path, *args], 124, "", f"docker {args[0] if args else ''} timed out after {timeout} s")
 
 
 def quiet(*args, timeout=10):
@@ -87,6 +92,13 @@ def vm_memory_gb():
 
 _cache = {}
 CACHE_SECONDS = 1.0   # the dashboard polls state() constantly; one `docker inspect` per second is plenty
+_silent = set()       # names whose last inspect didn't say whether they exist (hung, paused, API error): not the same as "no such one"
+# What docker says when the answer really is "it isn't there": no object by that name, or no daemon that could be running it
+# (the CLI's wording for that changed between versions, and differs on Windows).
+_ABSENT = ("no such object", "no such container", "cannot connect to the docker daemon", "daemon is running",
+           "daemon is not running",
+           "open //./pipe/dockerdesktoplinuxengine: the system cannot find the file specified",
+           "cannot connect to podman")
 
 
 def inspect(name, fresh=False):
@@ -94,12 +106,25 @@ def inspect(name, fresh=False):
     if hit and not fresh and time.monotonic() - hit[0] < CACHE_SECONDS:
         return hit[1]
     r = quiet("inspect", name)
-    try:
-        data = json.loads(r.stdout)[0] if r is not None and r.returncode == 0 else None
-    except (ValueError, IndexError):
-        data = None
+    data = None
+    if r is not None and r.returncode == 0:
+        try:
+            data = json.loads(r.stdout)[0]
+        except (ValueError, IndexError):
+            pass
+    absent = r is not None and r.returncode != 0 and any(said in (r.stderr or "").lower() for said in _ABSENT)
+    if data is None and not absent and docker_path():
+        _silent.add(name)
+    else:
+        _silent.discard(name)
     _cache[name] = (time.monotonic(), data)
     return data
+
+
+def unanswered(name):
+    """True when Docker is installed but didn't say whether `name` exists or runs. Ask before doing what needs it stopped."""
+    inspect(name)
+    return name in _silent
 
 
 def forget(name):
@@ -177,14 +202,14 @@ def pull(image, say=None):
         return
     if say:
         say(f"Pulling {image} (first time only)...")
-    r = docker("pull", image)
+    r = docker("pull", image, timeout=900)
     if r.returncode != 0:
         die(f"Couldn't pull {image}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'unknown error'}")
 
 
 def refresh(image, say=None):
     """Pull again so an old cached image gets its newer build; a failed pull keeps the one we have."""
-    r = docker("pull", "--quiet", image, timeout=300)
+    r = docker("pull", "--quiet", image, timeout=45)         # only a courtesy: on a network that blocks the registry it must not hold up the start
     if r.returncode != 0 and say:
         say(f"Couldn't check {image} for a newer build; using the one already here.")
 
@@ -197,7 +222,7 @@ def image_built(image):
 
 def run(*args):
     """`docker run -d ...`; dies with docker's message on failure."""
-    r = docker("run", "-d", *args)
+    r = docker("run", "-d", *args, timeout=600)
     if r.returncode != 0:
         die(f"docker run failed: {r.stderr.strip()}")
     return r.stdout.strip()
@@ -206,6 +231,6 @@ def run(*args):
 def host_gateway_ip():
     """The address containers use to reach services on this Mac/host."""
     r = docker("run", "--rm", "--add-host", "mchost:host-gateway", "--entrypoint", "sh", "alpine/socat:latest",
-               "-c", "grep mchost /etc/hosts | cut -f1")
+               "-c", "grep mchost /etc/hosts | cut -f1", timeout=300)      # may have to fetch the tiny image first
     ip = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ""
     return ip or "192.168.65.254"

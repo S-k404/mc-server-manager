@@ -11,6 +11,7 @@ from pathlib import Path
 
 HOME = Path(tempfile.mkdtemp(prefix="mc-test-home-"))
 os.environ["MC_HOME"] = str(HOME)
+os.environ["MC_NO_MENUBAR"] = "1"        # a test that starts a server must never pop up a real menu bar icon
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest  # noqa: E402
@@ -49,10 +50,10 @@ def no_desktop_notifications(monkeypatch):
 def clean_home():
     from mcctl import platform
     platform._ttl_cache.clear()              # lan_ip / vpn_active are cached for a few seconds: never carry one test's answer into the next
-    for sub in ("servers", "backups", "tunnel"):
+    for sub in ("servers", "backups", "tunnel", "logs"):
         shutil.rmtree(HOME / sub, ignore_errors=True)
         (HOME / sub).mkdir()
-    for f in (".mc-settings.json", ".mc-events.jsonl", ".mc-metrics.jsonl", ".mc-voice.json"):
+    for f in (".mc-settings.json", ".mc-events.jsonl", ".mc-metrics.jsonl", ".mc-voice.json", ".mc-menubar.json"):
         (HOME / f).unlink(missing_ok=True)
     yield
 

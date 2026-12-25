@@ -2,13 +2,17 @@
 import contextlib
 import errno
 import hashlib
+import http.client as _httpclient
 import json
 import os
+import random
 import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -17,8 +21,9 @@ import urllib.request
 from pathlib import Path
 
 from . import config, loaders, platform
-from .atomic import write_atomic, write_json_atomic  # noqa: F401  (re-exported: core.write_json_atomic)
-from .rcon import Rcon, RconError
+from .atomic import append_log, write_atomic, write_json_atomic  # noqa: F401  (re-exported: core.write_json_atomic)
+from .rcon import Rcon, RconError, RconTimeout
+from .redact import redact
 
 ROOT = Path(os.environ.get("MC_HOME") or Path(__file__).resolve().parent.parent)
 SERVERS = ROOT / "servers"
@@ -29,6 +34,8 @@ SETTINGS_FILE = ROOT / ".mc-settings.json"
 TMUX = platform.tmux_path()
 UA = "mc-server-manager/3.0 (+https://github.com/S-k404/mc-server-manager)"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+LOG_FILE = ROOT / "logs" / "mc.log"          # one line per result or warning, from the CLI, the dashboard and the agent alike
+LOG_MAX = 1_000_000                          # rotated at 1 MB; mc.log.1 to .3 are the older ones
 
 
 # ---------- reporting ----------
@@ -52,6 +59,13 @@ class Reporter:
     def info(self, msg): print(msg)
     def heading(self, msg): print(msg)
     def progress(self, msg): print(msg, end="", flush=True)
+    def download_start(self, name, total=None): pass
+    def download_progress(self, name, got, total=None): pass
+    def download_finish(self, name): pass
+    def batch_start(self, description, total, status=""): return None
+    def batch_update(self, completed=None, advance=None, total=None, status=None): pass
+    def batch_print(self, msg): self.info(msg)
+    def batch_finish(self, status="Done"): pass
 
 
 _reporter = Reporter()
@@ -62,11 +76,34 @@ def set_reporter(r):
     _reporter = r
 
 
-def ok(msg): _reporter.ok(msg)
-def warn(msg): _reporter.warn(msg)
+def log_line(kind, text):
+    """Add one line to logs/mc.log: time | process id | which command | kind | what happened. Secrets and addresses are removed
+    first, newlines can't forge a second line, and it never raises: the log must not be the reason anything fails."""
+    try:
+        who = " ".join(sys.argv[1:3]) or Path(sys.argv[0]).stem or "mc"
+        what = " ".join(str(text).split())[:500]
+        append_log(LOG_FILE, redact(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} | {os.getpid()} | mc {who} | {kind} | {what}\n"), LOG_MAX, 3)
+    except Exception:
+        pass
+
+
+def ok(msg):
+    log_line("ok", msg)
+    _reporter.ok(msg)
+
+
+def warn(msg):
+    log_line("warn", msg)
+    _reporter.warn(msg)
+
+
 def info(msg): _reporter.info(msg)
 def head(msg): _reporter.heading(msg)
 def progress(msg): _reporter.progress(msg)
+def batch_start(description, total, status=""): return _reporter.batch_start(description, total, status)
+def batch_update(completed=None, advance=None, total=None, status=None): _reporter.batch_update(completed, advance, total, status)
+def batch_print(renderable): _reporter.batch_print(renderable)
+def batch_finish(status="Done"): _reporter.batch_finish(status)
 
 
 # ---------- safe writes, locks, disk space ----------
@@ -190,7 +227,8 @@ def save_setting(key, value):
         except (OSError, ValueError):
             data = {}
         data[key] = value
-        write_json_atomic(SETTINGS_FILE, data, mode=0o600 if data.get("webhook_url") else None)   # the webhook URL is a secret
+        secret = data.get("webhook_url") or data.get("curseforge_key")
+        write_json_atomic(SETTINGS_FILE, data, mode=0o600 if secret else None)
 
 
 # ---------- .properties files ----------
@@ -307,44 +345,145 @@ def port_open(host, port, timeout=1.5):
 
 
 # ---------- http ----------
-def http(url, data=None):
-    body = json.dumps(data).encode() if data is not None else None
-    req = urllib.request.Request(url, data=body, headers={"User-Agent": UA, "Content-Type": "application/json"})
+# Every network call in mc goes through http / http_text / download (the exceptions are alerts.py: a webhook must give up after
+# 6 s, and llm.py: it only talks to localhost). They retry what a second try can fix and turn what is left into a sentence.
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+TRIES = 3
+BACKOFF = (1.0, 3.0)                    # seconds before try 2 and try 3 (plus a little jitter)
+MAX_RETRY_AFTER = 30.0
+
+
+class Truncated(ConnectionError):
+    """The server closed the connection before the whole file arrived (http.client does not always say so)."""
+
+
+_TRANSIENT = (urllib.error.URLError, TimeoutError, ConnectionError, _httpclient.HTTPException, ssl.SSLError)
+
+
+def _pause(seconds):
+    time.sleep(seconds)
+
+
+def _retry_after(err):
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.load(r)
-    except urllib.error.HTTPError:
+        return min(MAX_RETRY_AFTER, max(0.0, float(err.headers.get("Retry-After"))))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _permanent(err):
+    """A failure that a second try cannot fix (a certificate that does not verify)."""
+    return isinstance(getattr(err, "reason", err), ssl.SSLCertVerificationError)
+
+
+def _with_retries(fn, tries=TRIES):
+    """fn() with transient failures retried: connection trouble, timeouts, and HTTP 429/500/502/503/504 (honouring Retry-After).
+    Other HTTP errors (404 and friends: callers rely on them) are raised at once. After the last try the last error is raised."""
+    for attempt in range(tries):
+        last = attempt == tries - 1
+        try:
+            return fn()
+        except urllib.error.HTTPError as e:
+            if e.code not in RETRY_STATUS or last:
+                raise
+            wait = _retry_after(e)
+        except _TRANSIENT as e:
+            if last or _permanent(e):
+                raise
+            wait = None
+        _pause(wait if wait is not None else BACKOFF[min(attempt, len(BACKOFF) - 1)] + random.uniform(0, 0.5))
+
+
+def _host(url):
+    return urllib.parse.urlparse(url).netloc or url
+
+
+def _gave_up(e, url, what="reaching"):
+    """A sentence for an error that survived the retries (always raises Fail)."""
+    host = _host(url)
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in RETRY_STATUS:
+            die(f"{host} is having trouble (HTTP {e.code}); try again in a minute.")
+        die(f"{host} refused the request (HTTP {e.code} {e.reason}).")
+    die(f"Network error {what} {host}: {getattr(e, 'reason', None) or e}")
+
+
+def _fetch(url, timeout, data=None, headers=None):
+    """The bytes of a reply. HTTP errors other than 429/5xx are raised as urllib.error.HTTPError (callers check for 404)."""
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, **(headers or {})})
+
+    def get():
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    try:
+        return _with_retries(get)
+    except urllib.error.HTTPError as e:
+        if e.code in RETRY_STATUS:
+            _gave_up(e, url)
         raise
-    except (urllib.error.URLError, TimeoutError) as e:
-        die(f"Network error reaching {urllib.parse.urlparse(url).netloc}: {getattr(e, 'reason', e)}")
+    except (OSError, _httpclient.HTTPException) as e:
+        _gave_up(e, url)
+
+
+def http(url, data=None, headers=None):
+    """JSON from `url` (POSTing `data` as JSON when given)."""
+    body = json.dumps(data).encode() if data is not None else None
+    raw = _fetch(url, 20, body, {"Content-Type": "application/json", **(headers or {})})
+    if not raw.strip():
+        return None                                                  # 204 No Content and friends
+    try:
+        return json.loads(raw)
+    except ValueError:
+        die(f"Unexpected reply from {_host(url)}: it did not send JSON. A Wi-Fi sign-in page or a firewall may be in the way.")
 
 
 def http_text(url):
     """A small text file (e.g. a maven `.sha1`), stripped; dies with a clear message when it can't be fetched."""
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.read().decode().strip()
-    except (urllib.error.URLError, TimeoutError) as e:
-        die(f"Network error reaching {urllib.parse.urlparse(url).netloc}: {getattr(e, 'reason', e)}")
+    return _fetch(url, 20).decode(errors="replace").strip()
 
 
-def download(url, dest, sha1_expected=None, sha256_expected=None):
-    """Download to dest atomically; verify sha1 and/or sha256 when given."""
+def download(url, dest, sha1_expected=None, sha256_expected=None, max_bytes=None):
+    """Download to dest atomically (retrying a dropped connection); verify sha1 and/or sha256 when given. A hash mismatch is never
+    retried. `max_bytes` stops the download as soon as it is clearly too big (the size announced, or what has arrived), so a wrong
+    link to a huge file doesn't fill the disk before anything is checked."""
     dest = Path(dest)
     require_disk(dest.parent, 2.0, f"download {dest.name}")
     tmp = dest.with_name(dest.name + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    try:
+
+    def fetch():
         with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f)
-    except (urllib.error.URLError, TimeoutError) as e:
-        tmp.unlink(missing_ok=True)
-        die(f"Download failed for {dest.name}: {getattr(e, 'reason', e)}")
-    if sha1_expected and sha1(tmp) != sha1_expected.lower() or sha256_expected and sha256(tmp) != sha256_expected.lower():
-        tmp.unlink()
-        die(f"Checksum mismatch downloading {dest.name}; nothing installed.")
-    tmp.rename(dest)
+            want = r.headers.get("Content-Length")
+            total = int(want) if want and want.isdigit() else None
+            _reporter.download_start(dest.name, total)
+            if max_bytes and total and total > max_bytes:
+                _reporter.download_finish(dest.name)
+                die(f"{dest.name} is {total / 1e6:.0f} MB, more than the {max_bytes / 1e6:.0f} MB allowed; not downloading it.")
+            got = 0
+            try:
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+                    got += len(chunk)
+                    _reporter.download_progress(dest.name, got, total)
+                    if max_bytes and got > max_bytes:
+                        die(f"{dest.name} is bigger than the {max_bytes / 1e6:.0f} MB allowed; stopped downloading it.")
+            finally:
+                _reporter.download_finish(dest.name)
+            if want and want.isdigit() and got != int(want):
+                raise Truncated(f"got {got} of {want} bytes")
+    try:
+        try:
+            _with_retries(fetch)
+        except urllib.error.HTTPError as e:
+            _gave_up(e, url)
+        except (OSError, _httpclient.HTTPException) as e:
+            die(f"Download failed for {dest.name}: {getattr(e, 'reason', None) or e}")
+        if sha1_expected and sha1(tmp) != sha1_expected.lower() or sha256_expected and sha256(tmp) != sha256_expected.lower():
+            die(f"Checksum mismatch downloading {dest.name}; nothing installed.")
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)                                  # Fail, Ctrl-C, a full disk: never leave a half file behind
+        raise
     return dest
 
 
@@ -364,10 +503,30 @@ def sha256(path):
     return h.hexdigest()
 
 
+# Commands that are harmless to run twice. When RCON times out on one of these the console may be tried as well; any other command
+# (give, tp, kick, op ...) that RCON already holds must not be sent again.
+IDEMPOTENT = ("list", "tick query", "seed", "time query", "worldborder get", "banlist", "whitelist list", "data get",
+              "forceload query", "locate", "save-on", "save-off", "save-all", "chunky progress")
+
+
+def is_idempotent(command):
+    command = command.strip().lower()
+    return any(command == c or command.startswith(c + " ") for c in IDEMPOTENT)
+
+
+def safe_filename(name, what="file name"):
+    """`name` if it is a plain file name: no folder parts, not '.', '..' or empty. A name that came from a website (a mod's file
+    name) or from a prompt must never be able to leave the folder it is joined to."""
+    if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name or "\\" in name or "\x00" in name:
+        die(f"Refusing the unsafe {what} {name!r}.")
+    return name
+
+
 def strip_log_prefix(line):
     return re.sub(r"^\[[\d:]+\] \[[^\]]+\]: ", "", line)
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 PLAYER_LIST_RE = re.compile(r"(?:of a max of (\d+) )?players online:?[ \t]*(.*)")
 
 
@@ -376,7 +535,8 @@ def parse_player_list(reply):
 
     Stays on the reply's own line: a console-fallback reply is several log lines, and an empty list
     must not pick up the next line as a player name."""
-    m = PLAYER_LIST_RE.search(reply)
+    cleaned = ANSI_RE.sub("", reply or "")
+    m = PLAYER_LIST_RE.search(cleaned)
     if not m:
         return None
     return (int(m.group(1)) if m.group(1) else None), [n.strip() for n in m.group(2).split(",") if n.strip()]
@@ -385,6 +545,10 @@ def parse_player_list(reply):
 # ---------- servers ----------
 _rcon_clients = {}
 _rcon_lock = threading.Lock()
+
+
+MCSERVE_MARKER = ".mcserve-run.json"   # written by mcserve while it runs a world (shared MC_HOME contract v1)
+MCSERVE_KEY = "mcserve"                # mcserve's own data in instance.json: kept on save, dropped from a copy
 
 
 class Server:
@@ -442,7 +606,11 @@ class Server:
         return key in self.props()
 
     def set_prop(self, key, value):
-        set_property(self.dir / "server.properties", key, value)
+        """Change one line of server.properties (see set_property: every other line keeps its bytes). Read, change and write happen
+        under the config lock and the file is replaced atomically, so two changes made at once (the agent and a person) can't lose
+        one, and a crash can't leave half a file."""
+        with file_lock(self.dir / ".mc-config.lock", "saving settings", wait=5, label=f"'{self.name}'"):
+            set_property(self.dir / "server.properties", key, value)
 
     @property
     def port(self):
@@ -465,8 +633,62 @@ class Server:
     def container(self):
         return f"minecraftvps-{self.name}"
 
+    # ----- mcserve (the web portal that can share this MC_HOME; see README "Using with mcserve") -----
+    def _mcserve_marker(self):
+        """What mcserve's run marker says, live or stale; {} when there is none or it can't be read."""
+        try:
+            m = json.loads((self.dir / MCSERVE_MARKER).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return m if isinstance(m, dict) else {}
+
+    def mcserve_run(self):
+        """mcserve's run marker (servers/<name>/.mcserve-run.json) when mcserve runs this world right now, else None. Live means
+        its native process is alive, or its container is running/restarting. A stale marker is ignored and never deleted: mcserve
+        cleans up its own. Docker being down or slow can't block this for long (container.quiet has a timeout)."""
+        m = self._mcserve_marker()
+        if not m:
+            return None
+        if m.get("runtime") == "docker":
+            name = m.get("container")
+            if not isinstance(name, str) or not name:
+                return None
+            from . import container as dk
+            return m if dk.state(name) in ("running", "restarting") else None
+        pid = m.get("pid")
+        if type(pid) is not int or pid <= 0:
+            return None
+        import psutil
+        if not psutil.pid_exists(pid):
+            return None
+        started = m.get("started")
+        try:
+            born = psutil.Process(pid).create_time()
+        except psutil.Error:
+            return m                                    # it exists but can't be looked at: believe the marker
+        if isinstance(started, (int, float)) and born > started + 60:
+            return None                                 # younger than the marker: the number was reused (after a reboot)
+        return m
+
+    def owner(self, sessions=None):
+        """Who runs this world now: "mcserve" (a live mcserve marker), "mc" (mc's own tmux session, Windows process or
+        container) or None (nobody: it is stopped)."""
+        if self.mcserve_run() is not None:
+            return "mcserve"
+        return "mc" if self._mc_up(sessions) else None
+
+    def refuse_if_mcserve(self):
+        """The tool that started a world owns it: mc doesn't start, stop or change files of a world mcserve runs."""
+        if self.mcserve_run() is not None:
+            die(f"'{self.name}' is running under mcserve; stop it from the mcserve portal.")
+
     def up(self, sessions=None):
-        """Process alive: the tmux session (or Windows process) exists, or the container is running/restarting.
+        """Process alive: mc's own process (see _mc_up) or a live mcserve run (mcserve_run). A world mcserve runs counts as up, so
+        everything that wants a stopped server (restore, rename, upgrade...) leaves it alone."""
+        return self._mc_up(sessions) or self.mcserve_run() is not None
+
+    def _mc_up(self, sessions=None):
+        """mc's own process is alive: the tmux session (or Windows process) exists, or the container is running/restarting.
         `sessions` (from session_names()) lets a caller that checks many servers share one tmux call. Windows has no tmux and ignores it."""
         if self.docker:
             from . import container as dk
@@ -478,14 +700,32 @@ class Server:
 
     def listening(self, timeout=0.5):
         """The server answers on its port. For Docker that's the container's own healthcheck, because Docker
-        publishes the port on the host before the server inside is ready."""
+        publishes the port on the host before the server inside is ready. A world mcserve runs: its own container's healthcheck
+        when it has one, else the port."""
+        m = self.mcserve_run()
+        if m is not None:
+            if m.get("runtime") == "docker":
+                from . import container as dk
+                health = dk.health(m["container"])
+                if health not in ("none", "missing"):
+                    return health == "healthy"
+            return port_open("127.0.0.1", self.port, timeout)
         if self.docker:
             from . import container as dk
             return dk.health(self.container) == "healthy"
         return port_open("127.0.0.1", self.port, timeout)
 
     def accepting(self):
-        return self.up() and self.listening(1.5)
+        if not self.up():
+            return False
+        if self.listening(0.5):
+            return True
+        p = self.props()
+        if p.get("enable-rcon") == "true":
+            port = self.inst.rcon_port or int(p.get("rcon.port", 0) or 0) or 25575
+            if port and port_open("127.0.0.1", port, 0.5):
+                return True
+        return False
 
     def last_exit(self):
         if self.docker:
@@ -498,6 +738,10 @@ class Server:
             return None
 
     def started_at(self):
+        m = self.mcserve_run()
+        if m is not None:
+            started = m.get("started")
+            return float(started) if isinstance(started, (int, float)) and not isinstance(started, bool) else None
         if self.docker:
             from . import container as dk
             return dk.started_at(self.container)
@@ -518,12 +762,32 @@ class Server:
 
     def java_flags(self):
         inst = self.inst
-        return [*loaders.gc_flags(inst.ram_gb, inst.gc), "--enable-native-access=ALL-UNNAMED", *loaders.launch_args(inst)]
+        flags = loaders.gc_flags(inst.ram_gb, inst.gc, inst.java_major, inst.compact_headers)
+        return [*flags, "--enable-native-access=ALL-UNNAMED", *loaders.launch_args(inst)]
 
     def launch_argv(self, java):
         return [*platform.keep_awake_prefix(), str(java), *self.java_flags()]
 
+    def pane_processes(self):
+        """Every process running in this server's tmux pane (the shell, caffeinate, java and anything they started), as psutil objects.
+        Empty for a Docker server and when there is no session."""
+        if self.docker:
+            return []
+        import psutil
+        out = tmux("list-panes", "-t", f"={self.session}:", "-F", "#{pane_pid}", capture=True).stdout.split()
+        procs = []
+        for pid in out:
+            try:
+                root = psutil.Process(int(pid))
+                procs += [root, *root.children(recursive=True)]
+            except (psutil.Error, ValueError):
+                continue
+        return procs
+
     def java_pid(self):
+        m = self.mcserve_run()
+        if m is not None:                       # mcserve's native process (its container's lives in another PID namespace)
+            return m.get("pid") if m.get("runtime") != "docker" else None
         if self.docker:
             return None  # the process lives in the container's own PID namespace; see resources.py
         if platform.IS_WIN:
@@ -543,14 +807,19 @@ class Server:
         return None
 
     # ----- RCON -----
-    def ensure_rcon(self, used_ports=()):
-        """Make sure RCON is enabled with a strong password on a free port."""
-        p = self.props()
-        port = self.inst.rcon_port or int(p.get("rcon.port", 0) or 0)
+    def rcon_port_for(self, used_ports=()):
+        """The RCON port ensure_rcon sets: the one this server has, unless it has none or that one belongs to another server."""
+        port = self.inst.rcon_port or int(self.prop("rcon.port", "0") or 0)
         if not port or port == 25575 and self.port != 25565 or port in used_ports:
             port = self.port + 10
             while port in used_ports:
                 port += 1
+        return port
+
+    def ensure_rcon(self, used_ports=()):
+        """Make sure RCON is enabled with a strong password on a free port."""
+        p = self.props()
+        port = self.rcon_port_for(used_ports)
         if p.get("enable-rcon") != "true":
             self.set_prop("enable-rcon", "true")
         if len(p.get("rcon.password", "")) < 20:
@@ -583,6 +852,8 @@ class Server:
 
     def send(self, command):
         """Type a command into the server console (no reply)."""
+        if self.mcserve_run() is not None:          # mcserve holds that console: mc has no session or container to type into
+            die(f"Couldn't reach '{self.name}': it runs under mcserve and RCON doesn't answer. Use the mcserve portal.")
         if self.docker:
             from . import container as dk
             dk.send_stdin(self.container, command)
@@ -594,10 +865,11 @@ class Server:
         tmux("send-keys", "-t", f"={self.session}:", "-l", command)
         tmux("send-keys", "-t", f"={self.session}:", "Enter")
 
-    def run(self, command, wait=1.5):
-        """Run a console command and return its reply text."""
+    def run(self, command, wait=1.5, timeout=None):
+        """Run a console command and return its reply text. `timeout` (seconds) is how long RCON may take to answer: a slow
+        command such as `save-all flush` on a big world asks for more than the default."""
         client = self.rcon()
-        if client and self.accepting():
+        if client and (self.up() or self.accepting()):
             try:
                 # Minecraft shares one RCON output buffer between connections, so commands from
                 # different mc processes must take turns or their replies get mixed together.
@@ -605,14 +877,22 @@ class Server:
                 with open(self.state_dir / "rcon.lock", "w+", encoding="utf-8") as lock:
                     platform.lock_fd(lock.fileno(), blocking=True)
                     try:
-                        return client.command(command)
+                        return client.command(command, timeout)
                     finally:
                         with contextlib.suppress(OSError):
                             platform.unlock_fd(lock.fileno())
+            except RconTimeout as e:
+                if not is_idempotent(command):
+                    # the server has the command and may run it: typing it into the console as well would run it twice
+                    die(f"'{self.name}' did not answer in time ({e}). It was not sent again; look before you retry.")
+                if os.environ.get("MC_DEBUG"):
+                    print(f"[debug] RCON timed out for {command!r}: {e}; using console", flush=True)
             except RconError as e:
                 if os.environ.get("MC_DEBUG"):
                     print(f"[debug] RCON failed for {command!r}: {e}; using console", flush=True)
                 # RCON not up yet (still starting): fall back to the console
+        if is_idempotent(command) and not command.lstrip().lower().startswith("save-") and self.mcserve_run() is not None:
+            return ""       # a question, and only RCON reaches a world mcserve runs: no answer. (Anything else is refused by send.)
         start = self.log_size()
         self.send(command)
         time.sleep(wait)
@@ -634,8 +914,22 @@ class Server:
             die(f"Server '{self.name}' is not running. Start it: mc -s {self.name} start")
 
     def require_stopped(self, action):
+        self.refuse_if_mcserve()
         if self.up():
             die(f"Stop '{self.name}' before you {action}: mc -s {self.name} stop")
+        self.refuse_if_docker_is_silent()
+
+    def refuse_if_docker_is_silent(self):
+        """up() says False when Docker doesn't reply. That is good enough for a status line, not for touching the world's files.
+        Asked about mc's own container and about the one an mcserve marker names (which reads as stale then)."""
+        from . import container as dk
+        names = [self.container] if self.docker else []
+        marker = self._mcserve_marker()
+        if marker.get("runtime") == "docker" and isinstance(marker.get("container"), str) and marker["container"]:
+            names.append(marker["container"])
+        if any(dk.unanswered(n) for n in names):
+            die(f"Docker isn't answering, so mc can't tell whether '{self.name}' is stopped. Nothing was changed; "
+                "try again when Docker Desktop responds.")
 
     # ----- paths -----
     @property

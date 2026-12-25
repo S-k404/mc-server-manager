@@ -6,8 +6,11 @@ The background agent calls `check()` every tick with the latest resource sample.
 Each alert is sent once, repeated at most every 30 minutes, and followed by a "resolved" note. Delivery: a Mac
 notification, the event log, and an optional Discord webhook. The webhook URL is a secret: it lives only in the
 settings file (mode 600) and is never printed or logged.
+The webhook call uses urllib directly instead of core.http on purpose: an alert must give up after 6 s and never retry, or a
+dead webhook would hold up the agent's loop. (The only other direct user is llm.py, which talks to localhost.)
 """
 import json
+import re
 import shutil
 import urllib.error
 import urllib.parse
@@ -53,6 +56,20 @@ def step(book, key, bad, for_s, now, text_bad, text_ok):
     return out
 
 
+def _check_server(book, s, r, now):
+    tps = min(20.0, 1000.0 / r["mspt"]) if r.get("mspt") else None
+    out = [(lvl, s.name, txt) for lvl, txt in step(
+        book, f"lag:{s.name}", tps is not None and tps < LAG_TPS, 60, now,
+        f"'{s.name}' is lagging: {tps or 0:.0f} TPS ({r.get('mspt', 0):.0f} ms/tick)",
+        f"'{s.name}' is running smoothly again")]
+    limit = s.inst.ram_gb
+    out += [(lvl, s.name, txt) for lvl, txt in step(
+        book, f"ram:{s.name}", bool(r.get("ram")) and r["ram"] / limit > RAM_FRACTION, 120, now,
+        f"'{s.name}' is using {r.get('ram', 0):.1f} of its {limit} GB of RAM. Raise it: mc -s {s.name} ram <gb>",
+        f"'{s.name}' RAM use is back to normal")]
+    return out
+
+
 def check(state, row, servers, now, disk_free_gb=None):
     """Evaluate every rule for one resource sample. Returns [(level, server_name|None, text)]."""
     book = state.setdefault("alerts", {})
@@ -61,21 +78,27 @@ def check(state, row, servers, now, disk_free_gb=None):
         r = row.get("servers", {}).get(s.name)
         if not r:
             continue
-        tps = min(20.0, 1000.0 / r["mspt"]) if r.get("mspt") else None
-        out += [(lvl, s.name, txt) for lvl, txt in step(
-            book, f"lag:{s.name}", tps is not None and tps < LAG_TPS, 60, now,
-            f"'{s.name}' is lagging: {tps or 0:.0f} TPS ({r.get('mspt', 0):.0f} ms/tick)",
-            f"'{s.name}' is running smoothly again")]
-        limit = s.inst.ram_gb
-        out += [(lvl, s.name, txt) for lvl, txt in step(
-            book, f"ram:{s.name}", bool(r.get("ram")) and r["ram"] / limit > RAM_FRACTION, 120, now,
-            f"'{s.name}' is using {r.get('ram', 0):.1f} of its {limit} GB of RAM. Raise it: mc -s {s.name} ram <gb>",
-            f"'{s.name}' RAM use is back to normal")]
+        try:                                              # a server whose instance.json can't be read must not silence the others
+            out += _check_server(book, s, r, now)
+        except Exception:
+            continue
     free = disk_free_gb if disk_free_gb is not None else shutil.disk_usage(ROOT).free / 2**30
     out += [(lvl, None, txt) for lvl, txt in step(
         book, "disk", free < DISK_GB, 0, now, f"Only {free:.1f} GB of disk left on this Mac",
         "Disk space is back above the limit")]
     return out
+
+
+SAFE_ADDRESS = re.compile(r"^[\w.\-]+:\d{1,5}$")
+
+
+def announce_address(target, addr):
+    """Tell the players on the server the internet address leads to that the address just changed, so a friend who drops out knows what to
+    use to come back. Only a plain host:port is ever written into the game; a server that isn't answering is simply skipped."""
+    if not target or not SAFE_ADDRESS.match(addr or "") or not target.accepting():
+        return False
+    target.run(f"say The internet address changed to {addr}. If you lose the connection, use it to come back.")
+    return True
 
 
 def check_vpn(state, now, address=None):
@@ -95,6 +118,10 @@ def check_vpn(state, now, address=None):
             target = next((x for x in all_servers() if x.name == vpn.forward_server()), None)
             if share.mode() and target:                  # the full invite, ready to forward (it shows only what the mode allows)
                 text += "\n" + network.invite(target)
+            try:
+                announce_address(target, addr)           # ... and the players already in the game hear it too
+            except Exception:                            # noqa: BLE001 - an alert must never fail because the chat couldn't be reached
+                pass
             out.append(("info", None, text))
         state["vpn_address"], state["vpn_lost"] = addr, False
     elif last and not lost:
