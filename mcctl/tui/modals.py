@@ -5,6 +5,7 @@ from pathlib import Path
 from rich.text import Text
 from textual import events, on, work
 from textual.app import ComposeResult
+from textual.css.query import NoMatches
 from textual.errors import NoWidget
 from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -176,6 +177,15 @@ class NewServer(ModalScreen[dict | None]):
         self.show_hint()
 
     # ---------- version + loader lists ----------
+    def _call(self, fn, *args):
+        """Post a UI update from a worker thread; ignore it if the dialog or app already closed."""
+        if not self.is_mounted or not self.app.is_running:
+            return
+        try:
+            self.app.call_from_thread(fn, *args)
+        except RuntimeError:
+            pass
+
     @work(thread=True, exclusive=True, group="new-versions")
     def load_versions(self, snapshots):
         from .. import provision
@@ -183,7 +193,7 @@ class NewServer(ModalScreen[dict | None]):
             versions = provision.release_versions(snapshots)
         except Exception:
             versions = []
-        self.app.call_from_thread(self.fill_versions, versions)
+        self._call(self.fill_versions, versions)
 
     def refill(self, select, options, value):
         """Replace a dropdown's options and selection, once the user isn't in the middle of choosing from it.
@@ -195,6 +205,8 @@ class NewServer(ModalScreen[dict | None]):
         self.apply_refill(select)
 
     def apply_refill(self, select):
+        if not self.is_mounted:
+            return
         want = self._want.get(select.id)
         if want is None or want == self._shown.get(select.id):
             return
@@ -211,52 +223,67 @@ class NewServer(ModalScreen[dict | None]):
         self._shown[select.id] = want
 
     def fill_versions(self, versions):
-        select = self.query_one("#version", Select)
+        if not self.is_mounted:
+            return
+        try:
+            select = self.query_one("#version", Select)
+        except NoMatches:
+            return
         label = f"Latest release ({versions[0]})" if versions else "Latest release (couldn't load the list)"
         keep = select.value if select.value in versions else ""          # toggling snapshots keeps what you picked
         self.refill(select, [(label, ""), *[(v, v) for v in versions]], keep)
-        self.refresh_loaders()
+        self.refresh_loaders(keep or None)
 
     @work(thread=True, exclusive=True, group="new-loaders")
-    def refresh_loaders(self):
+    def refresh_loaders(self, version=None):
         from .. import loaders, provision
-        version = self.query_one("#version", Select).value or None
         try:
             version = version or provision.latest_release()
             usable = provision.compatible_loaders(version)
         except Exception:
-            return self.app.call_from_thread(self.fill_loaders, list(loaders.KEYS), {})
-        self.app.call_from_thread(self.fill_loaders, usable, {})             # show the list at once...
+            return self._call(self.fill_loaders, list(loaders.KEYS), {})
+        self._call(self.fill_loaders, usable, {})             # show the list at once...
         try:
             notes = {k: provision.loader_note(k, version) for k in usable if k in ("neoforge", "paper")}
         except Exception:
             return
-        self.app.call_from_thread(self.fill_loaders, usable, notes)           # ...then add the "(beta)" cautions
+        self._call(self.fill_loaders, usable, notes)          # ...then add the "(beta)" cautions
 
     def fill_loaders(self, usable, notes):
+        if not self.is_mounted:
+            return
         from .. import loaders
-        select = self.query_one("#loader", Select)
+        try:
+            select = self.query_one("#loader", Select)
+        except NoMatches:
+            return
         keep = select.value if select.value in usable else usable[0]
         self.notes = notes
         self.refill(select, [(loaders.get(k).label + (" (beta)" if notes.get(k) else ""), k) for k in usable], keep)
         self.show_hint()
 
     def show_hint(self):
-        from .. import loaders
-        key = self.query_one("#loader", Select).value
-        if key is Select.NULL:
+        if not self.is_mounted:
             return
-        info = loaders.get(key)
-        text = info.blurb
-        if note := getattr(self, "notes", {}).get(key):
-            text += f"  [!] {note[0].upper()}{note[1:]}."
-        if self.query_one("#offline", Switch).value and not info.login_mods:
-            text += f"  [!] {info.label} has no login mod here, so offline accounts are unprotected."
-        self.query_one("#loader-hint", Static).update(text)
+        from .. import loaders
+        try:
+            key = self.query_one("#loader", Select).value
+            if key is Select.NULL:
+                return
+            info = loaders.get(key)
+            text = info.blurb
+            if note := getattr(self, "notes", {}).get(key):
+                text += f"  [!] {note[0].upper()}{note[1:]}."
+            if self.query_one("#offline", Switch).value and not info.login_mods:
+                text += f"  [!] {info.label} has no login mod here, so offline accounts are unprotected."
+            self.query_one("#loader-hint", Static).update(text)
+        except NoMatches:
+            return
 
     @on(Select.Changed, "#version")
     def version_changed(self, event):
-        self.refresh_loaders()
+        val = event.value
+        self.refresh_loaders(None if val in ("", Select.NULL) else val)
 
     @on(Select.Changed, "#loader")
     def loader_changed(self, event):

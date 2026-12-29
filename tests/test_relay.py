@@ -39,6 +39,7 @@ def fake_door(monkeypatch):
         was, door.open = door.open, None
         door.closed += bool(was)
         return bool(was)
+    monkeypatch.setattr(platform, "IS_WIN", False)         # the switch itself is POSIX-only; test its rules everywhere
     monkeypatch.setattr(core.Server, "up", lambda self, sessions=None: door.up)
     monkeypatch.setattr(relay, "local_only", lambda s: door.local)
     monkeypatch.setattr(relay, "spawn", spawn)
@@ -69,6 +70,13 @@ def test_it_stays_shut_without_a_whitelist_or_in_hidden_mode(make_server, props,
     with pytest.raises(Fail):
         relay.turn_on(s)
     assert relay.setting(s) == "" and s.prop("server-ip") == ""
+
+
+def test_turn_on_is_refused_on_windows(world, monkeypatch):
+    monkeypatch.setattr(platform, "IS_WIN", True)
+    with pytest.raises(Fail, match="Windows"):
+        relay.turn_on(world)
+    assert relay.setting(world) == ""
 
 
 def test_switching_on_keeps_the_world_on_this_mac_and_opens_only_the_relay(world, fake_door):
