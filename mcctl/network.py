@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from . import container as dk
-from . import moddoctor, platform, share, vpn
+from . import llm, moddoctor, platform, relay, share, vpn
 from .core import ROOT, port_open
 from .provision import installed_javas
 
@@ -200,10 +200,19 @@ def doctor(servers, auth=False):
     for s in servers:
         if s.accepting() and not vpn_on:   # connecting to our own LAN address proves nothing while a VPN is on
             reachable = port_open(ip, s.port)
+            switch = relay.setting(s)
             if mode == "hidden":
                 add("Network", not reachable, f"'{s.name}' is not reachable from the Wi-Fi (hidden mode)",
                     f"'{s.name}' is still reachable from the Wi-Fi although hidden mode is on",
                     f"restart it so it listens on this Mac only: mc -s {s.name} restart")
+            elif switch == "off":
+                add("Network", not reachable, f"'{s.name}' is not reachable from the Wi-Fi (Friends on my Wi-Fi is off)",
+                    f"'{s.name}' is still reachable from the Wi-Fi although Friends on my Wi-Fi is off",
+                    f"restart it so it listens on this Mac only: mc -s {s.name} restart")
+            elif switch == "on" and not relay.running(s):
+                why = relay.blocked(s)
+                add("Network", False, "", f"Friends on my Wi-Fi is on for '{s.name}', but the door isn't open",
+                    why[1] if why else f"restart it, so the world itself listens on this Mac only: mc -s {s.name} restart")
             else:
                 shown = f"{share.host()}:{s.port}" if mode == "local" else f"{ip}:{s.port}"   # local mode never prints the number
                 add("Network", reachable, f"'{s.name}' reachable on Wi-Fi at {shown}", f"'{s.name}' not reachable at {shown}",
@@ -221,6 +230,7 @@ def doctor(servers, auth=False):
             exposed = [b.get("HostIp") for b in (ports.get(f"{rcon}/tcp") or [])]
             add(f"Server '{s.name}'", exposed == ["127.0.0.1"], "RCON only reachable from this machine",
                 f"RCON is published on {exposed}", f"restart it: mc -s {s.name} restart")
+    checks += model_checks()
     from . import agent                         # imported here: the agent imports this module's neighbours
     hours = agent.hold_hours()
     if hours is not None:
@@ -256,13 +266,42 @@ def doctor(servers, auth=False):
     return checks
 
 
+def model_checks():
+    """One line about the optional local model, when it is in use or answering. Never a problem for somebody who doesn't use it."""
+    st = llm.status()
+    if not st["allowed"] or not (st["ready"] or st["enabled"]):
+        return []
+    where = "the Docker copy" if st["source"] == "docker" else "the Ollama on this Mac"
+    if not st["ready"]:
+        return [Check("Local model", False, "the local model is turned on but isn't answering",
+                      "open the Ollama app, or run: mc llm start")]
+    if not st["model_present"]:
+        get = "mc llm start" if st["source"] == "docker" else f"ollama pull {st['model']}"
+        return [Check("Local model", False, f"the model '{st['model']}' isn't downloaded (or can't answer questions)",
+                      f"{get}   (or pick another: mc llm model <name>)")]
+    return [Check("Local model", True, f"{where} answers with {st['model']}", "")]
+
+
 def display_address(s, live=False, show_ip=False):
     """Everything about where people join `s` that may be shown. Every screen and message asks here, so hidden mode can't
     leak the Wi-Fi address by one place forgetting. `show_ip=True` (mc share --show-ip) reveals it on purpose.
     Returns {mode, this_mac, wifi (what to tell people on the Wi-Fi, or None), internet (or None), note}."""
     mode = share.mode()
     wifi, note = None, ""
-    if show_ip or mode is None:
+    switch = relay.setting(s)                # this world's Friends on my Wi-Fi switch: '' leaves it to the share mode
+    if switch and not show_ip:
+        if mode == "hidden":
+            note = "hidden: friends join through the internet address only"
+        elif switch == "off":
+            note = "Friends on my Wi-Fi is off for this world"
+        elif not relay.running(s):
+            note = "Friends on my Wi-Fi is on; it opens while the world runs"
+        elif mode == "local" and share.bonjour_alive():
+            wifi = f"{share.host()}:{s.port}"
+        else:
+            wifi = f"{platform.lan_ip()}:{s.port}" if mode is None else None
+            note = "" if wifi else "the local name isn't published yet (mc share mode local)"
+    elif show_ip or mode is None:
         wifi = f"{platform.lan_ip()}:{s.port}"
     elif mode == "local":
         if share.bonjour_alive():
@@ -277,7 +316,12 @@ def display_address(s, live=False, show_ip=False):
 
 def wifi_label(a):
     """The Wi-Fi part of display_address as short text for a screen."""
-    return a["wifi"] or ("hidden" if a["mode"] == "hidden" else "name not published")
+    if a["wifi"]:
+        return a["wifi"]
+    if a["mode"] == "hidden":
+        return "hidden"
+    return "off" if "Friends on my Wi-Fi is off" in a["note"] else "not open" if "Friends on my Wi-Fi" in a["note"] \
+        else "name not published"
 
 
 def invite(s, live=False, show_ip=False):
@@ -287,7 +331,7 @@ def invite(s, live=False, show_ip=False):
     lines = [f"Join my Minecraft server '{s.name}' (Java {s.version}):"]
     if a["wifi"]:
         lines.append(f"  Address: {a['wifi']}  (same Wi-Fi" + (")" if mode == "local" and not show_ip else ", VPN off)"))
-    elif mode == "local":
+    elif mode == "local" and "Friends on my Wi-Fi is off" not in a["note"]:
         lines.append("  Address: the local name isn't published yet; I'll send it.")
     if a["internet"]:
         lines.append(f"  From anywhere: {a['internet']}  (this changes whenever the VPN reconnects; I'll send the new one)")

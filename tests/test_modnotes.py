@@ -139,31 +139,63 @@ def docker_stubs(monkeypatch):
 def test_start_runs_ollama_on_loopback_with_its_models_in_a_volume(monkeypatch):
     ran, removed = docker_stubs(monkeypatch)
     pulled = []
-    monkeypatch.setattr(llm, "ready", lambda: True)
+    answers = iter([False, True])                                        # nothing there, then the new container answers
+    monkeypatch.setattr(llm, "ready", lambda: next(answers))
     monkeypatch.setattr(llm, "has_model", lambda name=None: False)
     monkeypatch.setattr(llm, "pull_model", lambda name=None: pulled.append(name))
     llm.start()
     [args] = ran
     assert args[args.index("--name") + 1] == llm.CONTAINER and llm.CONTAINER in removed
-    assert "127.0.0.1:11434:11434" in args                              # this Mac only, never the Wi-Fi
+    assert f"127.0.0.1:{llm.PORT}:{llm.PORT}" in args                   # this Mac only, never the Wi-Fi
     assert f"{llm.VOLUME}:/root/.ollama" in args and "--cap-drop" in args and "ALL" in args
     assert args[args.index("--memory") + 1] == "4g" and args[args.index("--restart") + 1] == "unless-stopped"
-    assert llm.enabled() and pulled == [None]                            # the default model is downloaded once
+    assert llm.enabled() and core.setting("llm") == "docker" and pulled == [None]    # downloaded because it was asked for
 
 
-def test_start_skips_the_download_when_the_model_is_there_and_stop_keeps_the_volume(monkeypatch):
+@pytest.mark.parametrize("present", [True, False])
+def test_an_ollama_that_already_answers_is_used_without_docker_and_nothing_is_downloaded(monkeypatch, present, capsys):
     ran, removed = docker_stubs(monkeypatch)
     pulled = []
     monkeypatch.setattr(llm, "ready", lambda: True)
-    monkeypatch.setattr(llm, "has_model", lambda name=None: True)
+    monkeypatch.setattr(llm, "has_model", lambda name=None: present)
     monkeypatch.setattr(llm, "pull_model", lambda name=None: pulled.append(name))
     llm.start()
-    assert pulled == []
+    assert ran == removed == pulled == []                                # no container, no download
+    assert core.setting("llm") == "host" and llm.enabled()
+    out = " ".join(capsys.readouterr().out.split())                      # the console wraps long lines
+    assert "the Ollama on this Mac" in out and ("ollama pull qwen2.5:1.5b" in out) is (not present)
+
+
+def test_start_never_runs_the_docker_copy_beside_your_own_ollama_or_on_a_taken_port(monkeypatch):
+    ran, _ = docker_stubs(monkeypatch)
+    monkeypatch.setattr(llm, "ready", lambda: False)
+    monkeypatch.setattr(llm, "host_app", lambda: "/Applications/Ollama.app")
+    with pytest.raises(Fail, match="Open the Ollama app"):
+        llm.start()
+    monkeypatch.setattr(llm, "host_app", lambda: None)
+    monkeypatch.setattr(llm, "port_open", lambda *a: True)               # something answers 11434, but not like Ollama
+    with pytest.raises(Fail, match="Something else is using port"):
+        llm.start()
+    assert ran == [] and not llm.enabled()
+
+
+def test_stop_removes_only_mcs_own_copy_and_keeps_the_volume(monkeypatch, capsys):
+    ran, removed = docker_stubs(monkeypatch)
+    monkeypatch.setattr(dk, "state", lambda name: "running")
+    core.save_setting("llm", "docker")
     llm.stop()
-    assert not llm.enabled() and removed[-1] == llm.CONTAINER           # the container goes, the volume stays
+    assert not llm.enabled() and not llm.allowed() and removed == [llm.CONTAINER]    # the container goes, the volume stays
+    removed.clear()
+    monkeypatch.setattr(dk, "state", lambda name: "missing")
+    monkeypatch.setattr(llm, "ready", lambda: True)
+    core.save_setting("llm", "host")
+    capsys.readouterr()
+    llm.stop()
+    out = capsys.readouterr().out
+    assert removed == [] and "Your own Ollama is still running" in out and "Local model stopped" not in out
 
 
-def test_set_model_validates_the_name_and_pulls_it_only_if_the_server_is_up(monkeypatch):
+def test_set_model_validates_the_name_and_never_downloads(monkeypatch):
     pulled = []
     monkeypatch.setattr(llm, "ready", lambda: False)
     monkeypatch.setattr(llm, "pull_model", lambda name=None: pulled.append(name))
@@ -173,8 +205,41 @@ def test_set_model_validates_the_name_and_pulls_it_only_if_the_server_is_up(monk
     assert llm.model() == "llama3.2:1b" and pulled == []
     monkeypatch.setattr(llm, "ready", lambda: True)
     monkeypatch.setattr(llm, "has_model", lambda name=None: False)
-    llm.set_model("qwen2.5:0.5b")
-    assert pulled == ["qwen2.5:0.5b"]
+    llm.set_model("qwen2.5:3b")
+    assert llm.model() == "qwen2.5:3b" and pulled == []
+
+
+@pytest.mark.parametrize("name", ["nomic-embed-text", "nomic-embed-text:latest", "gpt-oss:120b-cloud", "glm-4.6:cloud"])
+def test_search_only_and_cloud_models_are_refused_by_name(name):
+    with pytest.raises(Fail):
+        llm.set_model(name)
+    assert llm.model() == llm.DEFAULT_MODEL
+
+
+def test_a_downloaded_model_is_judged_by_what_ollama_says_it_can_do(monkeypatch):
+    listing = [{"name": "qwen2.5:1.5b", "capabilities": ["completion", "tools"]},
+               {"name": "vectors:latest", "capabilities": ["embedding"]},
+               {"name": "old-bert:latest", "details": {"families": ["nomic-bert"]}},
+               {"name": "sneaky:latest", "capabilities": ["completion"], "remote_host": "https://ollama.com"}]
+    monkeypatch.setattr(llm, "_listing", lambda: listing)
+    assert llm.usable_models() == ["qwen2.5:1.5b"]
+    for name in ("vectors", "old-bert", "sneaky"):
+        with pytest.raises(Fail):
+            llm.set_model(name)
+        core.save_setting("llm_model", name)                             # edited by hand: still never asked
+        with pytest.raises(Fail):
+            llm.chat("s", "u")
+    st = llm.status()
+    assert st["source"] == "host" and st["ready"] and st["models"] == ["qwen2.5:1.5b"] and not st["model_present"]
+
+
+def test_the_model_is_never_reached_through_a_proxy(ollama, monkeypatch):
+    fake = ollama(answer={"ok": True})
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert llm.ready() and llm.chat("s", "u") and fake.chats()
 
 
 def test_notes_need_the_model_to_be_on(monkeypatch):
@@ -185,10 +250,10 @@ def test_notes_need_the_model_to_be_on(monkeypatch):
     assert not llm.notes_on()
 
 
-def test_status_survives_missing_docker(monkeypatch):
+def test_status_survives_missing_docker_and_a_missing_ollama(monkeypatch):
     monkeypatch.setattr(dk, "available", lambda: False)
     st = llm.status()
-    assert st["docker"] is False and st["ready"] is False and st["model_present"] is False
+    assert st["source"] == "none" and st["ready"] is False and st["model_present"] is False and st["models"] == []
 
 
 # ---------- reading the page ----------
@@ -430,13 +495,19 @@ def run_cli(*args):
 
 
 def test_cli_llm_status_notes_and_model(monkeypatch):
-    base = {"docker": True, "enabled": False, "model": "qwen2.5:1.5b", "notes": True, "running": False, "ready": False,
-            "model_present": False}
+    base = {"source": "none", "ready": False, "running": False, "enabled": False, "allowed": True, "model": "qwen2.5:1.5b",
+            "models": [], "notes": True, "host_installed": False, "model_present": False}
     monkeypatch.setattr(llm, "status", lambda: base)
     assert "mc llm start" in run_cli("llm").output
-    monkeypatch.setattr(llm, "status", lambda: {**base, "enabled": True, "running": True, "ready": True, "model_present": True})
+    monkeypatch.setattr(llm, "status", lambda: {**base, "host_installed": True})
+    assert "Open the Ollama app" in run_cli("llm").output
+    monkeypatch.setattr(llm, "status", lambda: {**base, "allowed": False, "ready": True, "source": "host"})
+    assert "off (mc has stopped using it)" in run_cli("llm").output
+    monkeypatch.setattr(llm, "status", lambda: {**base, "enabled": True, "running": True, "ready": True, "model_present": True,
+                                                "source": "host", "models": ["qwen2.5:1.5b", "big:30b"]})
     out = run_cli("llm").output
     assert "qwen2.5:1.5b" in out and "(downloaded)" in out and "Notes on new mods: on" in out
+    assert "the Ollama on this Mac" in out and "big:30b" in out and "Docker" not in out
     assert run_cli("llm", "notes", "off").exit_code == 0 and core.setting("mod_notes") is False
     assert run_cli("llm", "model").output.strip() == "Model: qwen2.5:1.5b"
     assert run_cli("llm", "notes", "maybe").exit_code != 0

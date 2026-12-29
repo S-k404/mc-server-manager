@@ -155,7 +155,7 @@ def _text(value):
 
 
 def _fabric(text, meta, z):
-    d = json.loads(text)
+    d = json.loads(text, strict=False)       # Fabric accepts a raw line break or tab inside a text, so such a mod is not broken
     meta.id, meta.version = str(d["id"]), str(d.get("version", ""))
     meta.name, meta.description = str(d.get("name") or ""), str(d.get("description") or "")
     meta.needs = [Need(k, _text(v)) for k, v in (d.get("depends") or {}).items()]

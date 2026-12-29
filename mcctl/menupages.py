@@ -1,65 +1,39 @@
-"""What the menu bar popover says: status words, the five pages, and where everything sits. Pure (no AppKit, no calls into a
-server; only the event log is read for the Activity page), so every sentence and every click target is tested here and
+"""What the menu bar popover says: status words, the pages, and where everything sits. Pure (no AppKit, no calls into a server;
+only the event log is read for the Activity page), so every sentence, click target, key press and spoken label is tested here and
 `menubar_mac.py` only paints what it is given.
 
-A page is a list of Blocks. `layout()` turns them into rows with a y position and the clickable regions, `hit()` finds the region
-under a point. Addresses shown anywhere come from `Row.addresses`, which `menubar.Collector` fills from `network.display_address`.
+The popover, top to bottom: the world picker (name and status; it opens a list of all worlds, each with Start or Stop), four named
+tabs (Overview, Players, Settings, More), the page, and a footer. A page is a list of Blocks. `layout()` turns them into rows with a
+y position and the clickable regions, `hit_regions()` finds the region under a point, `move_focus()` walks them with the arrow keys.
+Addresses shown anywhere come from `Row.addresses`, which `menubar.Collector` fills from `network.display_address`.
 """
 import math
+import textwrap
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import cat, events, settings_schema
 from .resources import fmt_uptime
 
-PAGES = ("overview", "players", "network", "system", "activity", "server", "settings")
-PAGE_TITLES = {"overview": "Overview", "players": "Players", "network": "Network", "system": "System", "activity": "Activity",
-               "server": "Server settings", "settings": "Menu bar"}
-PAGE_SYMBOLS = {"overview": "square.grid.2x2", "players": "person.2", "network": "network", "system": "cpu", "activity": "clock",
-                "server": "gearshape", "settings": "slider.horizontal.3"}
+TABS = ("overview", "players", "settings", "more")
+PAGES = TABS
+TAB_TITLES = {"overview": "Overview", "players": "Players", "settings": "Settings", "more": "More"}
+MORE_SUBS = ("world", "mac", "internet", "activity", "menubar")
+MORE_TITLES = {"world": "World", "mac": "Mac", "internet": "Internet", "activity": "Activity", "menubar": "Menu bar"}
 
-# The popover, top to bottom (points; y grows downwards): the grass block with a one-line headline, the server chips (only with two
-# or more servers: one chip would only repeat the headline), the hotbar of page slots, the page's title row, the page itself, and
-# a quiet footer. One side margin (PAGE_X) and one text edge (PAGE_X + PAD, where card text, titles and section labels all start).
-POP_W = 340
+# The popover, in points; y grows downwards. Its size never changes: the list of worlds covers the tabs and the page.
+POP_W = 380
 PAGE_X = 16
 PAGE_W = POP_W - 2 * PAGE_X
 PAD = 12                                  # inside a card: the left and right edge of the text
-LOGO = 22                                 # the grass block beside the headline
-HEAD_Y, HEAD_H = 16, 24
-CHIP_H, CHIP_GAP = 24, 6
-SLOT_H, SLOT_GAP = 30, 6
-LABEL_H = 18                              # the page's title row (a heading: sentence case, a little heavier than the section captions)
-PAGE_H = 300
-FOOT_H = 28
-BAND_GAP = 12                             # between the header, the chips, the hotbar and (after the page) the footer
-
-
-@dataclass(frozen=True)
-class Frame:
-    """Where the bands of the popover sit. Chosen when the popover opens: with one server there is no chip row, so it is shorter."""
-    multi: bool
-    head_y: int
-    chips_y: int
-    hotbar_y: int
-    label_y: int
-    page_y: int
-    foot_y: int
-    height: int
-
-
-def frame(multi=False):
-    y = HEAD_Y + HEAD_H + BAND_GAP
-    chips_y = y
-    if multi:
-        y += CHIP_H + BAND_GAP
-    label_y = y + SLOT_H + 8
-    page_y = label_y + LABEL_H + 4
-    foot_y = page_y + PAGE_H + BAND_GAP
-    return Frame(multi, HEAD_Y, chips_y, y, label_y, page_y, foot_y, foot_y + FOOT_H + 14)
-
-
-FRAME, FRAME_MULTI = frame(False), frame(True)
+PICKER_Y, PICKER_H = 12, 44
+TABS_Y, TABS_H = PICKER_Y + PICKER_H + 8, 32
+PAGE_Y = TABS_Y + TABS_H + 8
+PAGE_H = 384
+FOOT_Y, FOOT_H = PAGE_Y + PAGE_H + 8, 32
+POP_H = FOOT_Y + FOOT_H + 8
+LIST_Y, LIST_H = TABS_Y, PAGE_Y + PAGE_H - TABS_Y
+MIN_HIT = 28                              # nothing that can be clicked is lower (or narrower) than this
 
 RANK = {"off": 0, "good": 1, "busy": 2, "warn": 3, "bad": 4}
 LAG_TPS = 15.0            # below this the server is lagging; a 20 TPS server spends 50 ms or less per tick
@@ -92,11 +66,13 @@ class Row:
     whitelist: str = ""                      # "off" | "on, 4 players"
     ops_count: int = 0
     banned_count: int = 0
-    settings: dict = field(default_factory=dict)    # {key: value} of the settings the Server settings page edits (strings, as settings_schema reads them)
+    settings: dict = field(default_factory=dict)    # {key: value} of the settings the Settings tab edits (strings, as settings_schema reads them)
     addresses: list = field(default_factory=list)   # [(label, text)] straight from network.display_address, nothing else
+    mcserve: bool = False                    # mc serv (the web portal) runs this world: mc may look, but not stop or change it
 
 
-DEFAULT_PREFS = {"menubar_count": True, "menubar": True, "cats": True}
+DEFAULT_PREFS = {"menubar_count": True, "menubar": True, "menubar_stay": True, "cats": True}
+PORTAL_DEFAULT = "http://localhost:8080"
 
 
 @dataclass
@@ -109,13 +85,15 @@ class Snapshot:
     taken: float = 0.0
     prefs: dict = field(default_factory=lambda: dict(DEFAULT_PREFS))     # the settings the Menu bar page switches
     history: dict = field(default_factory=dict)      # the last hour: {"cpu": [...], "ram": [...], "servers": {name: {"players": [...], "mspt": [...]}}}
+    portal: str = ""                         # mc serv's address when its page answers on this Mac, else ""
+    portal_address: str = PORTAL_DEFAULT     # the address that is asked (setting mcserve_url)
 
     def row(self, name):
         return next((r for r in self.rows if r.name == name), None)
 
 
 def pick(snap, wanted=None):
-    """The server the pages are about: the one chosen, else the first one running, else the first."""
+    """The world the pages are about: the one chosen, else the first one running, else the first."""
     chosen = snap.row(wanted) if wanted else None
     if chosen:
         return chosen
@@ -203,10 +181,12 @@ def vpn_up(snap):
     return snap.net.get("tunnel") in ("ok", "connecting", "checking")
 
 
-def level(snap):
+def level(snap, pending=None):
     """The colour of the dot on the menu bar icon: the worst thing going on."""
     vpn_level = {"ok": "good", "connecting": "busy"}.get(snap.net.get("tunnel"), "off")
     levels = [row_level(r) for r in snap.rows] + [lv for lv, _ in attention(snap)] + [vpn_level]
+    if any(p.phase == "working" for p in (pending or {}).values()):
+        levels.append("busy")                                # something was just asked for
     return max(levels, key=RANK.get, default="off")
 
 
@@ -258,6 +238,90 @@ def address_of(r, label):
     return next((text for lab, text in r.addresses if lab == label), None)
 
 
+# ---------- what was asked for, until the answer shows ----------
+WORKING = {"start": "Starting...", "stop": "Stopping...", "restart": "Restarting...", "backup": "Backing up...",
+           "cancel": "Cancelling...", "invite": "Copying..."}
+DONE = {"start": "Started", "stop": "Stopped", "restart": "Restarted", "backup": "Backup made", "cancel": "Cancelled",
+        "invite": "Invite copied. Paste it to your friends."}
+FAILED = {"start": "Couldn't start", "stop": "Couldn't stop", "restart": "Couldn't restart", "backup": "Couldn't back up",
+          "cancel": "Couldn't cancel", "set": "Couldn't save", "invite": "Couldn't copy the invite"}
+TICK_SECONDS = 6           # how long the tick stays; a failure stays until it is clicked away or something else is asked
+START_GRACE = 10           # a world still stopped this long after its start returned did not stay up
+MOTION = ("start", "stop", "restart", "cancel")
+
+
+@dataclass(frozen=True)
+class Pending:
+    """One button press and how it is going. `token` tells a late answer from the press that replaced it."""
+    world: str
+    action: str
+    token: int = 0
+    phase: str = "working"       # working | done | failed
+    message: str = ""
+    since: float = 0.0           # when the phase began (monotonic)
+    returned: bool = False       # the call came back; a start then waits for the world to be seen online
+
+
+def finish(p, message, failed, how, now):
+    """The Pending after its call returned, or None when there is nothing left to say."""
+    if failed:
+        return replace(p, phase="failed", message=f"{FAILED.get(p.action, 'It did not work')}: {message}", since=now)
+    if p.action == "set":                                    # a switch already shows its new value: only a restart is news
+        return replace(p, phase="done", message=message, since=now) if "Restart" in message else None
+    if how == "warn" and message:                            # a countdown started: say what the service said
+        return replace(p, phase="done", message=message, since=now)
+    if p.action in ("start", "restart"):
+        return replace(p, returned=True, since=now)
+    return replace(p, phase="done", message=DONE.get(p.action, message), since=now)
+
+
+def settle(p, r, now):
+    """Look at the world again: the Pending as it is now, or None when it has had its say."""
+    if p is None or r is None:
+        return None
+    if p.phase == "working":
+        if not p.returned:
+            return p
+        if r.state == "running":
+            return replace(p, phase="done", message=DONE[p.action], since=now, returned=False)
+        if r.state == "crashed" or (r.state == "stopped" and now - p.since > START_GRACE):
+            return replace(p, phase="failed", since=now, returned=False,
+                           message=f"{FAILED[p.action]}: it stopped again. Open Dashboard to see why.")
+        return p
+    if p.phase == "done":
+        return p if now - p.since < TICK_SECONDS else None
+    if p.action in ("start", "restart") and r.state == "running":
+        return None                                          # it came up after all
+    return p
+
+
+def word_of(r, p=None):
+    """The world's state in words, counting what was just asked for."""
+    if p is not None and p.phase == "working" and p.action in WORKING:
+        return WORKING[p.action]
+    word = state_word(r)
+    return word + "..." if word in ("Starting", "Stopping", "Restarting") else word
+
+
+def level_of(r, p=None):
+    return "busy" if p is not None and p.phase == "working" else row_level(r)
+
+
+def in_motion(snap, pending=None):
+    """Something is starting or stopping: the only time the open popover looks every second."""
+    if any(p.phase == "working" and p.action in MOTION for p in (pending or {}).values()):
+        return True
+    return any(r.state == "starting" or r.countdown or (r.busy or "").split(" ")[0] in ("starting", "stopping", "restarting")
+               for r in snap.rows)
+
+
+MESSAGE_CHARS, MESSAGE_LINES = 44, 4
+
+
+def message_lines(text):
+    return textwrap.wrap(text, MESSAGE_CHARS)[:MESSAGE_LINES] or [""]
+
+
 # ---------- blocks ----------
 @dataclass(frozen=True)
 class Button:
@@ -267,27 +331,30 @@ class Button:
     arg: str = ""
     enabled: bool = True
     primary: bool = False
+    tip: str = ""
 
 
 @dataclass(frozen=True)
 class Block:
-    kind: str            # section | hero | kv | bar | spark | stepper | player | event | more | toggle | tabs | hint | note | cat | buttons
+    kind: str            # one of HEIGHT's keys
     label: str = ""
     value: str = ""
-    level: str = ""      # "" | good | busy | warn | bad | off: the dot (kv, event) or the bar colour ("" = the accent colour)
+    level: str = ""      # "" | good | busy | warn | bad | off: the dot (kv, event) or the bar colour ("" = the XP green)
     frac: float = 0.0
     copy: str = ""       # clicking a kv row copies this
-    tag: str = ""        # a player's "OP", the setting a toggle switches, or a chart's caption
-    buttons: tuple = ()  # a button row's buttons, a stepper's minus and plus, a tab strip's tabs
+    tag: str = ""        # a player's "OP", the setting a toggle switches, a chart's caption, the chosen world
+    buttons: tuple = ()  # a button row's buttons, a stepper's minus and plus, a tab strip's tabs, a world's button
     values: tuple = ()   # a chart's numbers (hero, spark)
-    action: str = ""     # what clicking a toggle does ("" = switch one of the menu bar's own settings)
+    action: str = ""     # what clicking the row does ("" on a toggle = switch one of the menu bar's own settings)
+    arg: str = ""
+    tip: str = ""
 
 
-CAT_CHANCE = 0.35        # of the popover openings that have an empty corner to put one in
+CAT_CHANCE = 0.35        # of the popover openings that have an empty page to put one on
 
 
 def cat_block(luck, where):
-    """[] or one cat for an empty space. `luck` is a number in [0, 1) rolled once per opening of the popover (None = no cats),
+    """[] or one cat for an empty page. `luck` is a number in [0, 1) rolled once per opening of the popover (None = no cats),
     so the same cat stays while the popover is open and it never flickers between refreshes."""
     if luck is None or luck >= CAT_CHANCE:
         return []
@@ -299,8 +366,8 @@ def idle_place(r):
     return r.state if r.state in ("crashed", "starting") else "stopped"
 
 
-def kv(label, value, lv="", copy=""):
-    return Block("kv", label, value, lv, copy=copy)
+def kv(label, value, lv="", copy="", action="", arg="", tip=""):
+    return Block("kv", label, value, lv, copy=copy, action=action, arg=arg, tip=tip)
 
 
 def bar(label, frac, text, lv=""):
@@ -315,20 +382,49 @@ def note(title, text=""):
     return Block("note", title, text)
 
 
-def actions(r):
-    """The buttons of the Overview page: only what can be done to this server now (a stopped one offers Start, a running one Stop),
-    all dimmed while another operation holds it; just Cancel while a countdown is running."""
+def hint(text):
+    return Block("hint", text)
+
+
+def message_block(p):
+    """[] or the line that says how the last button went: a tick, or why it failed. Clicking it puts it away."""
+    if p is None or p.phase == "working" or not p.message:
+        return []
+    return [Block("message", p.message, level="good" if p.phase == "done" else "bad", action="dismiss", arg=p.world,
+                  tip="Click to hide this")]
+
+
+TIPS = {"start": "Start this world", "stop": "Stop this world", "restart": "Stop this world and start it again",
+        "backup": "Save a backup of this world now", "cancel": "Stop the countdown", "invite": "Copy an invite to send to friends"}
+
+
+def act(label, symbol, action, arg, enabled=True, primary=False):
+    return Button(label, symbol, action, arg, enabled, primary, TIPS.get(action, ""))
+
+
+def actions(r, p=None, portal=""):
+    """The buttons for a world: only what can be done to it now. What was just asked for shows as such at once; a world mc serv
+    runs is stopped there; all are dimmed while another operation holds it; only Cancel while a countdown runs."""
+    if p is not None and p.phase == "working":
+        waiting = Button(WORKING.get(p.action, "Working..."), "hourglass", p.action, r.name, enabled=False, tip="Working on it")
+        if p.action == "start" and r.state == "starting":
+            return (waiting, act("Stop", "stop.fill", "stop", r.name))
+        return (waiting,)
+    if r.mcserve:
+        return (Button("Stop in mc serv", "arrow.up.forward.square", "portal", portal, enabled=bool(portal),
+                       tip="mc serv runs this world. Stop it there." if portal else
+                       "mc serv runs this world, but its page is not answering"),)
     if r.countdown:
-        return (Button("Cancel " + r.countdown, "xmark.circle", "cancel", r.name),)
+        return (act("Cancel " + r.countdown, "xmark.circle", "cancel", r.name),)
     free = not r.busy
-    stop = Button("Stop", "stop.fill", "stop", r.name, enabled=free)
+    stop = act("Stop", "stop.fill", "stop", r.name, enabled=free)
     if r.state == "starting":
         return (stop,)
     if r.state == "running":
-        return (stop, Button("Restart", "arrow.clockwise", "restart", r.name, enabled=free),
-                Button("Back up", "externaldrive", "backup", r.name, enabled=free))
-    return (Button("Start", "play.fill", "start", r.name, enabled=free, primary=True),
-            Button("Back up", "externaldrive", "backup", r.name, enabled=free))
+        return (stop, act("Restart", "arrow.clockwise", "restart", r.name, enabled=free),
+                act("Back up", "externaldrive", "backup", r.name, enabled=free))
+    return (act("Start", "play.fill", "start", r.name, enabled=free, primary=True),
+            act("Back up", "externaldrive", "backup", r.name, enabled=free))
 
 
 def warning(r, action):
@@ -345,17 +441,16 @@ def spark(label, values, text, lv=""):
     return Block("spark", label, text, lv, values=tuple(values))
 
 
-def hero(r, snap):
+def hero(r, snap, p=None):
     """The card at the top of the Overview: the state in big letters, what the server is, and the last hour as a small chart."""
     up = f"up {fmt_uptime(r.uptime_s)}" if r.state == "running" and r.uptime_s is not None else ""
-    port = f"port {r.port}" if r.state != "running" else ""              # a running server's address (with the port) is the Join row below
-    sub_line = " | ".join(x for x in (r.label, up, port) if x)
-    players = snap.history.get("servers", {}).get(r.name, {}).get("players", [])
-    return Block("hero", state_word(r), sub_line, row_level(r), tag="players, last hour", values=tuple(players))
+    sub_line = " | ".join(x for x in (r.label, up) if x)
+    players = snap.history.get("servers", {}).get(r.name, {}).get("players", []) if r.state == "running" else []
+    return Block("hero", word_of(r, p), sub_line, level_of(r, p), tag="players, last hour", values=tuple(players))
 
 
-HERO_DOT = 16                             # the state word starts this far right of the text edge (after the coloured dot)
-HERO_CHART_X, HERO_CHART_GAP, HERO_CHART_MIN = 164, 12, 60
+HERO_DOT = 18                             # the state word starts this far right of the text edge (after the coloured dot)
+HERO_CHART_X, HERO_CHART_GAP, HERO_CHART_MIN = 196, 12, 60
 
 
 def hero_chart(word_w):
@@ -369,49 +464,131 @@ def hero_chart(word_w):
     return x, w, (1.5 if w >= 110 else 1.0)  # a narrower chart keeps all its bars, with thinner gaps
 
 
-def overview(snap, r, luck=None):
+def other_trouble(snap, current):
+    """(level, sentence, action, arg) for the worst thing the page about `current` does not show itself, or None."""
+    out = []
+    for r in snap.rows:
+        if r.name != current and r.state == "crashed":
+            out.append(("bad", f"{r.name} crashed", "world", r.name))
+        elif r.name != current and lagging(r):
+            out.append(("warn", f"{r.name} is lagging", "world", r.name))
+    for lv, text in attention(snap):
+        if text in ("Docker is not running", "Internet play is down"):
+            out.append((lv, text, "more", "internet"))
+        elif text.startswith("Background"):
+            out.append((lv, text, "more", "activity"))
+    return sorted(out, key=lambda item: -RANK[item[0]])[0] if out else None
+
+
+def no_worlds(luck=None):
+    return [note("No worlds yet", "Make one with: mc create <name>"), *cat_block(luck, "free")]
+
+
+def overview(snap, r, luck=None, p=None):
     if r is None:
-        return [note("No servers yet", "Create one with: mc create <name>")]
-    out = [hero(r, snap)]
+        return no_worlds(luck)
+    out = []
+    trouble = other_trouble(snap, r.name)
+    if trouble:
+        lv, text, action, arg = trouble
+        out.append(Block("banner", text, level=lv, action=action, arg=arg, tip="Show it"))
+    out.append(hero(r, snap, p))
+    if r.mcserve:
+        out.append(kv("Run by", "mc serv"))
     if r.state == "running":
-        out.append(kv("Players", f"{len(r.players)} / {r.max_players}" if r.max_players else str(len(r.players))))
-        _, text = best_address(r)
-        if text:
-            out.append(kv("Join", text, copy=text))
-        if r.mspt is not None and r.tps is not None:
-            out.append(bar("Tick", r.mspt / TICK_BUDGET_MS, f"{r.mspt:.1f} ms | {r.tps:.1f} TPS", "warn" if lagging(r) else "good"))
-        if r.ram_gb is not None and r.ram_max_gb:
-            out.append(bar("Memory", r.ram_gb / r.ram_max_gb, f"{r.ram_gb:.1f} / {r.ram_max_gb} GB"))
-        if r.cpu is not None:
-            out.append(bar("CPU", r.cpu / 100, f"{r.cpu:.0f}%", "warn" if r.cpu >= BUSY_CPU else ""))
+        out.append(kv("Players", f"{len(r.players)} of {r.max_players}" if r.max_players else str(len(r.players)),
+                      action="page", arg="players", tip="Show who is on"))
     else:
         out.append(kv("Last backup", fmt_age(r.last_backup) if r.last_backup is not None else "none yet"))
-        out += cat_block(luck, idle_place(r))
-    out.append(Block("buttons", buttons=actions(r)))
+    _, text = best_address(r)
+    if text:
+        out.append(kv("Address", text, copy=text))
+    if r.state == "running" and r.ram_gb is not None and r.ram_max_gb:
+        out.append(bar("Memory", r.ram_gb / r.ram_max_gb, f"{r.ram_gb:.1f} of {r.ram_max_gb} GB"))
+    if r.mcserve and not snap.portal:
+        out.append(hint(f"mc serv is not answering at {snap.portal_address.split('//')[-1]}. Its address is under More, Menu bar."))
+    out += message_block(p)
+    out.append(Block("buttons", buttons=actions(r, p, snap.portal)))
     return out
 
 
-MAX_PLAYERS_SHOWN = 3
+PLAYERS_SHOWN = 8
 
 
-def players_page(snap, r, luck=None):
+def players_page(snap, r, luck=None, p=None, start=0):
     if r is None:
-        return [note("No servers yet")]
+        return no_worlds(luck)
+    names = sorted(r.players, key=str.lower) if r.state == "running" else []
     if r.state != "running":
-        out = [note(f"{r.name} is {state_word(r).lower()}", "Players show up here while it is online"), *cat_block(luck, idle_place(r))]
+        out = [note(f"{r.name} is {word_of(r, p).lower().rstrip('.')}", "Players show up here while it is online"),
+               *cat_block(luck, idle_place(r))]
+    elif not names:
+        out = [note("No one online", "Copy the invite and send it to friends"), *cat_block(luck, "quiet")]
     else:
-        names = sorted(r.players, key=str.lower)
-        if not names:
-            out = [note("No one online", "Send them the invite below"), *cat_block(luck, "quiet")]
-        else:
-            out = [section(f"Online ({len(names)}{f' of {r.max_players}' if r.max_players else ''})")]
-            for name in names[:MAX_PLAYERS_SHOWN]:
-                out.append(Block("player", name, tag="OP" if name in r.ops else ""))
-            if len(names) > MAX_PLAYERS_SHOWN:
-                out.append(Block("more", f"+{len(names) - MAX_PLAYERS_SHOWN} more"))
-    out += [section("Access"), kv("Whitelist", r.whitelist or "off"),
-            kv("Operators and bans", f"{r.ops_count} ops | {r.banned_count} banned")]
-    out.append(Block("buttons", buttons=(Button("Copy invite for friends", "square.and.arrow.up", "invite", r.name),)))
+        start = start if 0 <= start < len(names) else 0
+        per = PLAYERS_SHOWN - 2 if message_block(p) else PLAYERS_SHOWN        # a message takes the room of two names
+        shown = names[start:start + per]
+        out = [section(f"Online ({len(names)}{f' of {r.max_players}' if r.max_players else ''})")]
+        out += [Block("player", name, tag="OP" if name in r.ops else "") for name in shown]
+        if len(names) > per:
+            rest = len(names) - start - len(shown)
+            out.append(Block("more", f"+{rest} more" if rest else "Back to the first", action="players",
+                             arg=str(start + per if rest else 0), tip="Show the others"))
+    out += message_block(p)
+    out.append(Block("buttons", buttons=(act("Copy invite for friends", "square.and.arrow.up", "invite", r.name),)))
+    return out
+
+
+# ---------- the list of worlds ----------
+WORLDS_SHOWN = 7
+WORLD_BTN_W = 100
+
+
+def world_top(count, top):
+    """The first world shown, kept inside the list."""
+    return max(0, min(top, count - WORLDS_SHOWN))
+
+
+def world_line(r, p=None):
+    """The second line of a world's row."""
+    if p is not None and p.phase == "failed":
+        return p.message
+    parts = [word_of(r, p)]
+    if r.state == "running" and r.players and not parts[0].endswith("..."):
+        parts.append(plural(len(r.players), "player"))
+    if r.mcserve:
+        parts.append("run by mc serv")
+    return ", ".join(parts)
+
+
+def world_button(r, p=None, portal=""):
+    """The one button of a world's row: Start, or Stop (or what is under way)."""
+    first = actions(r, p, portal)
+    if len(first) == 2 and not first[0].enabled and first[0].symbol == "hourglass":
+        return first[1]                                                       # loading: it can still be stopped
+    button = first[0]
+    if r.mcserve and button.action == "portal":
+        return replace(button, label="Stop")
+    if button.action == "cancel":
+        return replace(button, label="Cancel")
+    return button
+
+
+def worlds_page(snap, current, pending=None, top=0, luck=None):
+    if not snap.rows:
+        return no_worlds(luck)
+    top, pending = world_top(len(snap.rows), top), pending or {}
+    out = [section("Your worlds")]
+    if top:
+        out.append(Block("more", f"{top} more above", action="scroll", arg="-1", tip="Show the worlds above"))
+    for r in snap.rows[top:top + WORLDS_SHOWN]:
+        p = pending.get(r.name)
+        out.append(Block("world", r.name, world_line(r, p), level_of(r, p), tag="current" if r.name == current else "",
+                         buttons=(world_button(r, p, snap.portal),), action="world", arg=r.name,
+                         tip=p.message if p is not None and p.phase == "failed" else f"Show {r.name}"))
+    below = len(snap.rows) - top - WORLDS_SHOWN
+    if below > 0:
+        out.append(Block("more", f"{below} more below", action="scroll", arg="1", tip="Show the worlds below"))
     return out
 
 
@@ -467,7 +644,7 @@ def system_page(snap):
         return [note("Reading the Mac...")]
     disk_used = 1 - s.disk_free_gb / s.disk_total_gb if s.disk_total_gb else 0
     out = [bar("CPU", s.cpu_percent / 100, f"{s.cpu_percent:.0f}%", "warn" if s.cpu_percent >= BUSY_CPU else ""),
-           bar("Memory", s.ram_percent / 100, f"{s.ram_used_gb:.1f} / {s.ram_total_gb:.0f} GB", "warn" if s.ram_percent >= 90 else ""),
+           bar("Memory", s.ram_percent / 100, f"{s.ram_used_gb:.1f} of {s.ram_total_gb:.0f} GB", "warn" if s.ram_percent >= 90 else ""),
            bar("Disk", disk_used, f"{s.disk_free_gb:.0f} GB free", "warn" if s.disk_free_gb < 10 else ""),
            kv("Network", f"up {fmt_rate(s.net_up_kbs)} | down {fmt_rate(s.net_down_kbs)}"),
            kv("Load", " ".join(f"{x:.1f}" for x in s.load))]
@@ -476,15 +653,35 @@ def system_page(snap):
                       "warn" if s.on_battery and s.battery < 20 else ""))
     live = [r for r in snap.rows if r.state in ("running", "starting") and r.ram_gb is not None][:3]
     if live:
-        out.append(section("Servers"))
+        out.append(section("Worlds"))
         for r in live:
             out.append(kv(r.name, f"{r.ram_gb:.1f} GB" + (f" | {r.cpu:.0f}% CPU" if r.cpu is not None else ""), row_level(r)))
     return out
 
 
+def numbers_page(snap, r, luck=None):
+    """The technical numbers of one world."""
+    if r is None:
+        return no_worlds(luck)
+    out = [kv("Version", r.label or "-"), kv("Port", str(r.port) if r.port else "-")]
+    if r.state == "running":
+        if r.uptime_s is not None:
+            out.append(kv("Up for", fmt_uptime(r.uptime_s)))
+        if r.mspt is not None and r.tps is not None:
+            out.append(bar("Tick", r.mspt / TICK_BUDGET_MS, f"{r.mspt:.1f} ms | {r.tps:.1f} TPS", "warn" if lagging(r) else "good"))
+        if r.cpu is not None:
+            out.append(bar("CPU", r.cpu / 100, f"{r.cpu:.0f}%", "warn" if r.cpu >= BUSY_CPU else ""))
+        if r.ram_gb is not None and r.ram_max_gb:
+            out.append(bar("Memory", r.ram_gb / r.ram_max_gb, f"{r.ram_gb:.1f} of {r.ram_max_gb} GB"))
+    out += [kv("Whitelist", r.whitelist or "off"),
+            kv("Operators and bans", f"{r.ops_count} ops | {r.banned_count} banned"),
+            kv("Last backup", f"{fmt_age(r.last_backup)} | {r.backups} kept" if r.last_backup is not None else "none yet")]
+    return out
+
+
 EVENT_LEVEL = {"start": "good", "join": "good", "stop": "off", "leave": "off", "kill": "bad", "crash": "bad", "alert": "warn",
                "backup": "busy", "vpn": "busy", "restart": "busy"}
-EVENTS_SHOWN = 2
+EVENTS_SHOWN = 3
 
 
 def activity_page(snap, r, luck=None):
@@ -502,16 +699,27 @@ def activity_page(snap, r, luck=None):
             out.append(spark("Players", mine.get("players", []), str(len(r.players)) if r.state == "running" else "-", "good"))
             out.append(spark("Tick (ms)", mine.get("mspt", []), f"{r.mspt:.1f}" if r.mspt is not None else "-", "warn" if lagging(r) else "good"))
         out.append(spark("Mac CPU", snap.history.get("cpu", []), f"{snap.system.cpu_percent:.0f}%" if snap.system else "-"))
-    out.append(section("Background"))
     agent = {"ok": ("running", "good"), "down": ("not running", "warn"), "missing": ("not installed", "off")}
-    out.append(kv("Agent", *agent.get(snap.agent, ("checking...", ""))))
-    if r:
-        out.append(kv(f"Backup ({r.name})", f"{fmt_age(r.last_backup)} | {r.backups} kept" if r.last_backup is not None else "none yet"))
+    out.append(kv("Background helper", *agent.get(snap.agent, ("checking...", ""))))
     return out
 
 
-PREF_LABELS = (("menubar_count", "Show player count"), ("menubar", "Show icon with a server or VPN"), ("cats", "Cats"))
+PREF_LABELS = (("menubar_count", "Show player count"), ("menubar", "Show the icon when a world starts"),
+               ("menubar_stay", "Keep the icon when nothing runs"), ("cats", "Cats on empty pages"))
 
+
+def menubar_page(snap, r=None, luck=None):
+    """The icon's own switches."""
+    out = [section("Menu bar")]
+    for key, label in PREF_LABELS:
+        out.append(Block("toggle", label, "on" if snap.prefs.get(key, DEFAULT_PREFS[key]) else "off", tag=key))
+    out.append(kv("mc serv address", snap.portal_address.split("//")[-1], action="address", tip="Change where Open mc serv goes"))
+    out.append(hint("The icon stays even when nothing runs." if snap.prefs.get("menubar_stay", True) else
+                    "The icon leaves about 20 seconds after the last world stops."))
+    return out
+
+
+# ---------- the Settings tab: one world's settings ----------
 SERVER_SUBS = ("play", "world", "access", "auto")
 SUB_TITLES = {"play": "Play", "world": "World", "access": "Access", "auto": "Auto"}
 EDITABLE = {"play": ("difficulty", "gamemode", "pvp", "allow-flight", "hardcore"),
@@ -523,10 +731,12 @@ EDITABLE_KEYS = frozenset(k for keys in EDITABLE.values() for k in keys) - froze
 RESTART_KEYS = ("ram_gb", "gc")
 STEP = {"max-players": 1, "player-idle-timeout": 5}
 SHORT = {"gamemode": "Game mode", "allow-flight": "Allow flight", "view-distance": "View distance",
-         "simulation-distance": "Simulation dist.", "spawn-protection": "Spawn protection", "player-idle-timeout": "Idle kick (min)",
-         "white-list": "Whitelist", "online-mode": "Paid accounts only", "motd": "Message (MOTD)", "autostart": "Start at login",
-         "keep_alive": "Restart after a crash", "autobackup": "Back up on stop", "backup_keep": "Backups to keep",
-         "ram_gb": "Max RAM (GB)", "gc": "Garbage collector", "pvp": "PvP"}
+         "simulation-distance": "Simulation distance", "spawn-protection": "Spawn protection",
+         "player-idle-timeout": "Kick if idle (minutes)", "white-list": "Whitelist", "online-mode": "Paid accounts only",
+         "motd": "Server list message", "autostart": "Start at login", "keep_alive": "Restart after a crash",
+         "autobackup": "Back up on stop", "backup_keep": "Backups to keep", "ram_gb": "Max memory (GB)",
+         "gc": "Memory cleanup", "pvp": "Players can fight"}
+YES_NO = {"true": "Yes", "false": "No"}
 
 
 def set_arg(server, key, value):
@@ -540,82 +750,86 @@ def setting_block(r, key):
     if s is None or val is None:
         return None
     up = r.state in ("running", "starting")
-    restart = up and (key in RESTART_KEYS or (s in settings_schema.PROPS and not s.live))
-    label = SHORT.get(key, s.label.split(" (")[0]) + (" *" if restart and key not in READ_ONLY else "")
-    if key in READ_ONLY:
-        return kv(label, val or "-")
+    locked = r.mcserve or key in READ_ONLY
+    restart = up and not locked and (key in RESTART_KEYS or (s in settings_schema.PROPS and not s.live))
+    label = SHORT.get(key, s.label.split(" (")[0]) + (" *" if restart else "")
+    if locked:
+        return kv(label, YES_NO.get(val, val) if s.kind == "bool" else val or "-")
     if s.kind == "bool":
         on = val == "true"
-        return Block("toggle", label, "on" if on else "off", tag=set_arg(r.name, key, "false" if on else "true"), action="set")
+        return Block("toggle", label, "on" if on else "off", tag=set_arg(r.name, key, "false" if on else "true"), action="set",
+                     tip=s.label)
     if s.kind == "int" and val.lstrip("-").isdigit():
         n, lo, hi = int(val), s.min, s.max
         step = STEP.get(key) or (1 if (hi - lo) <= 64 else 5)
-        return Block("stepper", label, val, buttons=(
-            Button("-", "minus", "set", set_arg(r.name, key, max(lo, n - step)), enabled=n > lo),
-            Button("+", "plus", "set", set_arg(r.name, key, min(hi, n + step)), enabled=n < hi)))
+        return Block("stepper", label, val, tip=s.label, buttons=(
+            Button("-", "minus", "set", set_arg(r.name, key, max(lo, n - step)), enabled=n > lo, tip=f"Less: {s.label}"),
+            Button("+", "plus", "set", set_arg(r.name, key, min(hi, n + step)), enabled=n < hi, tip=f"More: {s.label}")))
     if s.kind == "choice" and val in s.choices:
         i, k = s.choices.index(val), len(s.choices)
-        return Block("stepper", label, val, buttons=(
-            Button("<", "chevron.left", "set", set_arg(r.name, key, s.choices[(i - 1) % k])),
-            Button(">", "chevron.right", "set", set_arg(r.name, key, s.choices[(i + 1) % k]))))
+        return Block("stepper", label, val, tip=s.label, buttons=(
+            Button("<", "chevron.left", "set", set_arg(r.name, key, s.choices[(i - 1) % k]), tip=f"Previous: {s.label}"),
+            Button(">", "chevron.right", "set", set_arg(r.name, key, s.choices[(i + 1) % k]), tip=f"Next: {s.label}")))
     return kv(label, val or "-")
 
 
-def server_page(snap, r, sub=None, luck=None):
+def tab_strip(subs, titles, chosen):
+    return Block("tabs", buttons=tuple(Button(titles[k], "", "sub", k, primary=(k == chosen)) for k in subs))
+
+
+def server_page(snap, r, sub=None, luck=None, p=None):
     if r is None:
-        return [note("No servers yet", "Create one with: mc create <name>")]
+        return no_worlds(luck)
     sub = sub if sub in SERVER_SUBS else "play"
-    out = [Block("tabs", buttons=tuple(Button(SUB_TITLES[k], "", "sub", k, primary=(k == sub)) for k in SERVER_SUBS))]
+    out = [tab_strip(SERVER_SUBS, SUB_TITLES, sub)]
     rows = [b for b in (setting_block(r, key) for key in EDITABLE[sub]) if b is not None]
     if not rows:
-        return out + [note("Start the server once", "Its settings file is created the first time it starts")]
+        return out + [note("Start the world once", "Its settings file is made the first time it starts")]
     out += rows
     starred = any(b.label.endswith(" *") for b in rows)
-    if starred and r.state == "running":                       # the footnote becomes the button that does it (it asks first if people are on)
-        out.append(Block("buttons", buttons=(Button("Restart to apply * changes", "arrow.clockwise", "restart", r.name,
-                                                    enabled=not r.busy and not r.countdown),)))
+    if r.mcserve:
+        out.append(hint("mc serv runs this world. Change its settings there."))
+        out += message_block(p)
+        out.append(Block("buttons", buttons=(Button("Open mc serv", "arrow.up.forward.square", "portal", snap.portal,
+                                                    enabled=bool(snap.portal), tip="Open mc serv in the browser"),)))
+    elif starred and r.state == "running":                     # the footnote becomes the button that does it (it asks first if people are on)
+        out += message_block(p)
+        button = act("Restart to apply * changes", "arrow.clockwise", "restart", r.name, enabled=not r.busy and not r.countdown)
+        if p is not None and p.phase == "working":
+            button = actions(r, p)[0]
+        out.append(Block("buttons", buttons=(button,)))
     else:
-        out.append(Block("hint", "Applied now where the game allows it." if r.state == "running" else
-                         "Saved to the server's files; applied when it starts."))
-        if sub == "access":                                    # the one tab with a free corner
-            out += cat_block(luck, "free")
+        out.append(hint("Changes apply at once where the game allows it." if r.state == "running" else
+                        "Saved now, used when the world starts."))
+        out += message_block(p)
     return out
 
 
-def settings_page(snap, r, luck=None):
-    out = [section("Menu bar")]
-    for key, label in PREF_LABELS:
-        out.append(Block("toggle", label, "on" if snap.prefs.get(key, DEFAULT_PREFS[key]) else "off", tag=key))
-    out.append(Block("hint", "The icon appears when a server or the VPN starts and leaves about 20 seconds after both are off."))
-    return out + cat_block(luck, "free")
-
-
-def build_page(page, snap, name=None, luck=None, sub=None):
-    """The blocks of one page, for the server called `name` (or the default pick). `luck`: see cat_block. `sub`: which part of
-    the Server settings page is open."""
+def build_page(page, snap, name=None, luck=None, sub=None, pending=None, start=0):
+    """The blocks of one tab, for the world called `name` (or the default pick). `luck`: see cat_block. `sub`: which part of the
+    Settings or More tab is open. `pending`: {world: Pending}. `start`: the first player shown."""
     r = pick(snap, name)
+    p = pending.get(r.name) if pending and r else None
     if page == "players":
-        return players_page(snap, r, luck)
-    if page == "network":
-        return network_page(snap, r)
-    if page == "system":
-        return system_page(snap)
-    if page == "activity":
-        return activity_page(snap, r, luck)
-    if page == "server":
-        return server_page(snap, r, sub, luck)
+        return players_page(snap, r, luck, p, start)
     if page == "settings":
-        return settings_page(snap, r, luck)
-    return overview(snap, r, luck)
+        return server_page(snap, r, sub, luck, p)
+    if page == "more":
+        sub = sub if sub in MORE_SUBS else "world"
+        builders = {"world": lambda: numbers_page(snap, r, luck), "mac": lambda: system_page(snap),
+                    "internet": lambda: network_page(snap, r), "activity": lambda: activity_page(snap, r, luck),
+                    "menubar": lambda: menubar_page(snap, r, luck)}
+        return [tab_strip(MORE_SUBS, MORE_TITLES, sub), *builders[sub]()]
+    return overview(snap, r, luck, p)
 
 
 # ---------- layout and clicks ----------
-HEIGHT = {"section": 26, "hero": 76, "kv": 24, "bar": 38, "spark": 38, "stepper": 30, "player": 28, "event": 22, "more": 22, "toggle": 30,
-          "tabs": 38, "hint": 44, "note": 96, "cat": 78, "buttons": 46}
-BUTTON_TOP, BUTTON_H, BUTTON_GAP = 8, 30, 8
+HEIGHT = {"section": 24, "banner": 32, "hero": 72, "kv": 28, "bar": 40, "spark": 40, "stepper": 32, "player": 28, "event": 28,
+          "more": 28, "toggle": 32, "tabs": 36, "hint": 40, "note": 96, "cat": 78, "message": 32, "world": 44, "buttons": 44}
+BUTTON_TOP, BUTTON_H, BUTTON_GAP = 6, 32, 8
 CARD_PAD = 12
-STEP_BTN, STEP_VALUE, STEP_GAP = 22, 64, 4      # a stepper is [ - ] value [ + ], flush with the card's right edge
-TAB_GAP, TAB_H = 6, 26
+STEP_BTN, STEP_VALUE, STEP_GAP = 28, 76, 4      # a stepper is [ - ] value [ + ], flush with the card's right edge
+TAB_GAP, TAB_H = 4, 28
 
 
 @dataclass(frozen=True)
@@ -626,6 +840,10 @@ class Region:
     h: float
     action: str          # "" = nothing happens (a disabled button)
     arg: str = ""
+    tip: str = field(default="", compare=False)          # shown when the pointer rests on it
+    spoken: str = field(default="", compare=False)       # what VoiceOver says
+    role: str = field(default="button", compare=False)   # button | check | tab
+    on: bool = field(default=False, compare=False)       # a ticked switch, the open tab
 
 
 @dataclass(frozen=True)
@@ -636,33 +854,74 @@ class Placed:
     regions: tuple = ()
 
 
+def block_height(b):
+    if b.kind == "message":
+        return max(HEIGHT["message"], 14 + 18 * len(message_lines(b.label)))
+    return HEIGHT[b.kind]
+
+
+def spoken(b):
+    """What VoiceOver says for a block that can't be clicked."""
+    if b.kind in ("kv", "bar", "spark", "stepper"):
+        return f"{b.label}: {b.value}"
+    if b.kind in ("hero", "note", "event"):
+        return ". ".join(x for x in (b.label, b.value) if x)
+    if b.kind == "player":
+        return b.label + (", operator" if b.tag else "")
+    if b.kind == "world":
+        return f"{b.label}, {b.value}"
+    if b.kind == "cat":
+        return "A small cat"
+    return b.label if b.kind in ("section", "hint", "banner", "message", "more") else ""
+
+
+def _regions(b, y, h, width):
+    if b.kind == "buttons":
+        n = len(b.buttons)
+        w = (width - BUTTON_GAP * (n - 1)) / n
+        return tuple(Region(i * (w + BUTTON_GAP), y + BUTTON_TOP, w, BUTTON_H, bt.action if bt.enabled else "", bt.arg,
+                            tip=bt.tip, spoken=bt.label if bt.enabled else f"{bt.label}, not available")
+                     for i, bt in enumerate(b.buttons))
+    if b.kind == "kv" and b.copy:
+        return (Region(0, y, width, h, "copy", b.copy, tip="Click to copy", spoken=f"{b.label}: {b.value}. Copy"),)
+    if b.kind in ("kv", "banner", "more", "message") and b.action:
+        return (Region(0, y, width, h, b.action, b.arg, tip=b.tip, spoken=spoken(b)),)
+    if b.kind == "toggle":
+        on = b.value == "on"
+        return (Region(0, y, width, h, b.action or "toggle", b.tag, tip=f"Turn {'off' if on else 'on'}: {b.tip or b.label}",
+                       spoken=b.label, role="check", on=on),)
+    if b.kind == "stepper":
+        minus, plus = b.buttons
+        px = width - CARD_PAD - STEP_BTN
+        mx = px - STEP_GAP - STEP_VALUE - STEP_GAP - STEP_BTN
+        return tuple(Region(x, y + (h - STEP_BTN) / 2, STEP_BTN, STEP_BTN, bt.action if bt.enabled else "", bt.arg, tip=bt.tip,
+                            spoken=f"{bt.tip}, now {b.value}") for x, bt in ((mx, minus), (px, plus)))
+    if b.kind == "tabs":
+        n = len(b.buttons)
+        w = (width - TAB_GAP * (n - 1)) / n
+        return tuple(Region(i * (w + TAB_GAP), y + 4, w, TAB_H, bt.action, bt.arg, spoken=bt.label, role="tab", on=bt.primary)
+                     for i, bt in enumerate(b.buttons))
+    if b.kind == "world":
+        button, = b.buttons
+        bx = width - CARD_PAD / 2 - WORLD_BTN_W
+        return (Region(bx, y + (h - MIN_HIT) / 2, WORLD_BTN_W, MIN_HIT, button.action if button.enabled else "", button.arg,
+                       tip=button.tip, spoken=f"{button.label} {b.label}"),
+                Region(0, y, bx - CARD_PAD / 2, h, b.action, b.arg, tip=b.tip, spoken=spoken(b), on=b.tag == "current"))
+    return ()
+
+
 def layout(blocks, width=PAGE_W, height=PAGE_H):
-    """([Placed], total height). The button row is pinned to the bottom of the page."""
+    """([Placed], total height). A button row (and the message above it) sits at the bottom of the page."""
+    tail, first_tail = 0, len(blocks)
+    while first_tail and blocks[first_tail - 1].kind in ("message", "buttons"):
+        first_tail -= 1
+        tail += block_height(blocks[first_tail])
     placed, y = [], 0
-    for b in blocks:
-        h = HEIGHT[b.kind]
-        regions = ()
-        if b.kind == "buttons":
-            y = max(y, height - h)
-            n = len(b.buttons)
-            w = (width - BUTTON_GAP * (n - 1)) / n
-            regions = tuple(Region(i * (w + BUTTON_GAP), y + BUTTON_TOP, w, BUTTON_H, bt.action if bt.enabled else "", bt.arg)
-                            for i, bt in enumerate(b.buttons))
-        elif b.kind == "kv" and b.copy:
-            regions = (Region(0, y, width, h, "copy", b.copy),)
-        elif b.kind == "toggle":
-            regions = (Region(0, y, width, h, b.action or "toggle", b.tag),)
-        elif b.kind == "stepper":
-            minus, plus = b.buttons
-            px = width - CARD_PAD - STEP_BTN
-            mx = px - STEP_GAP - STEP_VALUE - STEP_GAP - STEP_BTN
-            regions = (Region(mx, y + (h - STEP_BTN) / 2, STEP_BTN, STEP_BTN, minus.action if minus.enabled else "", minus.arg),
-                       Region(px, y + (h - STEP_BTN) / 2, STEP_BTN, STEP_BTN, plus.action if plus.enabled else "", plus.arg))
-        elif b.kind == "tabs":
-            n = len(b.buttons)
-            w = (width - TAB_GAP * (n - 1)) / n
-            regions = tuple(Region(i * (w + TAB_GAP), y + 4, w, TAB_H, bt.action, bt.arg) for i, bt in enumerate(b.buttons))
-        placed.append(Placed(b, y, h, regions))
+    for i, b in enumerate(blocks):
+        if i == first_tail and blocks[-1].kind == "buttons":
+            y = max(y, height - tail)
+        h = block_height(b)
+        placed.append(Placed(b, y, h, _regions(b, y, h, width)))
         y += h
     return placed, y
 
@@ -670,9 +929,9 @@ def layout(blocks, width=PAGE_W, height=PAGE_H):
 def hit(placed, x, y):
     """The clickable region under (x, y), or None. A disabled button has a region with no action, so a click on it is swallowed."""
     for p in placed:
-        for region in p.regions:
-            if region.x <= x < region.x + region.w and region.y <= y < region.y + region.h:
-                return region
+        found = hit_regions(p.regions, x, y)
+        if found:
+            return found
     return None
 
 
@@ -683,7 +942,34 @@ def hit_regions(regions, x, y):
     return None
 
 
-CARD_KINDS = ("kv", "bar", "spark", "stepper", "player", "event", "more", "toggle")
+def move_focus(regions, current, key):
+    """Where the keyboard goes: `key` is "up", "down", "left", "right", "next" or "prev"; `current` a region (or None). Left and
+    right stay in the row; up and down go to the nearest row, to what is closest sideways. Disabled regions are stepped over."""
+    live = sorted((r for r in regions if r.action), key=lambda r: (r.y + r.h / 2, r.x))
+    if not live:
+        return None
+    if current not in live:
+        return live[-1] if key in ("up", "left", "prev") else live[0]
+    i = live.index(current)
+    if key in ("next", "prev"):
+        return live[(i + (1 if key == "next" else -1)) % len(live)]
+    current = live[i]
+    middle, centre = current.y + current.h / 2, current.x + current.w / 2
+
+    def same_row(r):
+        return abs(r.y + r.h / 2 - middle) < min(r.h, current.h) / 2
+    if key in ("left", "right"):
+        row = sorted((r for r in live if same_row(r)), key=lambda r: r.x)
+        return row[max(0, min(len(row) - 1, row.index(current) + (1 if key == "right" else -1)))]
+    beyond = [r for r in live if not same_row(r) and (r.y + r.h / 2 > middle) == (key == "down")]
+    if not beyond:
+        return current
+    nearest = beyond[0] if key == "down" else beyond[-1]
+    line = nearest.y + nearest.h / 2
+    return min((r for r in beyond if abs(r.y + r.h / 2 - line) < nearest.h / 2), key=lambda r: abs(r.x + r.w / 2 - centre))
+
+
+CARD_KINDS = ("kv", "bar", "spark", "stepper", "player", "event", "more", "toggle", "world")
 
 
 def cards(placed):
@@ -699,77 +985,41 @@ def cards(placed):
     return out
 
 
-def hotbar(f=None):
-    """One slot per page, like the hotbar in the game, spanning exactly the width of the cards below. Clicking a slot opens its page."""
-    f = f or FRAME
-    n = len(PAGES)
-    w = (PAGE_W - (n - 1) * SLOT_GAP) / n
-    return tuple(Region(PAGE_X + i * (w + SLOT_GAP), f.hotbar_y, w, SLOT_H, "page", name) for i, name in enumerate(PAGES))
+# ---------- the picker, the tabs and the footer ----------
+def picker(snap, name=None, pending=None):
+    """(name, state word, level) for the top row."""
+    r = pick(snap, name)
+    if r is None:
+        return "No worlds yet", "", "off"
+    p = (pending or {}).get(r.name)
+    return r.name, word_of(r, p), level_of(r, p)
 
 
-FOOTER_LABELS = ("Open Dashboard", "Quit")
-FOOTER_WIDTHS = (132, 64)
+def header_regions(snap, page, name=None, pending=None, list_open=False):
+    """The world picker and, unless the list of worlds is open, the tabs. In the popover's own coordinates."""
+    world, word, _ = picker(snap, name, pending)
+    top = Region(PAGE_X, PICKER_Y, PAGE_W, PICKER_H, "worlds", tip="Close the list" if list_open else "Show all worlds",
+                 spoken=f"World: {world}{', ' + word if word else ''}. {'Close the list' if list_open else 'Show all worlds'}")
+    if list_open:
+        return (top,)
+    w = (PAGE_W - TAB_GAP * (len(TABS) - 1)) / len(TABS)
+    return (top, *(Region(PAGE_X + i * (w + TAB_GAP), TABS_Y, w, TABS_H, "page", key, spoken=TAB_TITLES[key], role="tab",
+                          on=key == page) for i, key in enumerate(TABS)))
 
 
-def footer(server=""):
-    """The two quiet text actions at the bottom, relative to the footer's own top left corner: the dashboard on the left, Quit on the
-    right. Each region is wider than its words so there is room for the pressed state; the words sit PAD in, level with the cards' text."""
-    dashboard, quit_ = FOOTER_WIDTHS
-    return (Region(PAGE_X, 0, dashboard, FOOT_H, "dashboard", server), Region(PAGE_X + PAGE_W - quit_, 0, quit_, FOOT_H, "quit"))
+FOOTER_LABELS = {"dashboard": "Open Dashboard", "portal": "Open mc serv", "quit": "Quit"}
+FOOTER_WIDTHS = {"dashboard": 134, "portal": 120, "quit": 56}
 
 
-@dataclass(frozen=True)
-class Chip:
-    region: Region
-    label: str
-    level: str
-    on: bool
-
-
-OVERFLOW_W = 36
-
-
-def chip_text(name):
-    return name if len(name) <= 10 else name[:9] + "..."
-
-
-def chip_width(name):
-    return 36 + 7 * len(chip_text(name))               # the dot, the padding and an estimate of the text (a little generous: "modded" is wide)
-
-
-def server_chips(rows, selected, f=None, width=PAGE_W):
-    """One chip per server on a row that starts at the page margin, the selected one lit. When they don't all fit the row keeps the selected one and its
-    neighbours, and a last chip "+N" picks the next server in turn, so every server can be reached."""
-    names = [r.name for r in rows]
-    if not names:
-        return ()
-    k = len(names)
-    widths = [chip_width(n) for n in names]
-    sel = names.index(selected) if selected in names else 0
-
-    def span(lo, hi):                                  # width of the chips lo..hi inclusive
-        return sum(widths[lo:hi + 1]) + CHIP_GAP * (hi - lo)
-    lo, hi, more = 0, k - 1, 0
-    if span(0, k - 1) > width:
-        room = width - OVERFLOW_W - CHIP_GAP
-        lo = hi = sel
-        while True:
-            grew = False
-            if hi + 1 < k and span(lo, hi + 1) <= room:
-                hi, grew = hi + 1, True
-            if lo > 0 and span(lo - 1, hi) <= room:
-                lo, grew = lo - 1, True
-            if not grew:
-                break
-        more = k - (hi - lo + 1)
-    x = PAGE_X
-    y = (f or FRAME_MULTI).chips_y
-    chips = []
-    for i in range(lo, hi + 1):
-        r = rows[i]
-        chips.append(Chip(Region(x, y, widths[i], CHIP_H, "server", r.name), chip_text(r.name), row_level(r), i == sel))
-        x += widths[i] + CHIP_GAP
-    if more:
-        chips.append(Chip(Region(x, y, OVERFLOW_W, CHIP_H, "server", names[(sel + 1) % k]), f"+{more}", "", False))
-    return tuple(chips)
-
+def footer(server="", portal=""):
+    """The text actions at the bottom, relative to the footer's own top left corner: the dashboard, mc serv when its page answers,
+    and Quit on the right."""
+    wide = FOOTER_WIDTHS
+    out = [Region(PAGE_X, 0, wide["dashboard"], FOOT_H, "dashboard", server, tip="Open the text dashboard in Terminal",
+                  spoken="Open Dashboard")]
+    if portal:
+        out.append(Region(PAGE_X + wide["dashboard"] + 8, 0, wide["portal"], FOOT_H, "portal", portal,
+                          tip="Open mc serv in the browser", spoken="Open mc serv"))
+    out.append(Region(PAGE_X + PAGE_W - wide["quit"], 0, wide["quit"], FOOT_H, "quit", tip="Take the icon away. Worlds keep running.",
+                      spoken="Quit the menu bar icon"))
+    return tuple(out)

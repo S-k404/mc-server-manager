@@ -1,8 +1,8 @@
 """The menu bar icon (macOS): what it collects, what its buttons do, and when it lives. `menubar_mac.py` draws it.
 
-The icon belongs to the servers and the Docker VPN: `servers.start` and `vpn.start` call `ensure_running()`, so it appears when
-either starts, and it leaves about 20 seconds after the last server stopped and the VPN is off (or when you choose Quit in its
-menu). `mc menubar --stay` keeps it up regardless.
+`servers.start` and `vpn.start` call `ensure_running()`, so the icon appears when either starts. By default it then stays (the
+setting menubar_stay), so a world can be started from it; with that switched off it leaves about 20 seconds after the last server
+stopped and the VPN is off. Quit in its menu always takes it away. `mc menubar --stay` keeps it up regardless.
 Everything it shows is read through the same service functions as the CLI and the dashboard (Sampler, Server.state,
 network.display_address, vpn.status, ...), and every button calls the function the matching command calls.
 """
@@ -12,10 +12,13 @@ import os
 import random
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 import psutil
 
@@ -24,7 +27,7 @@ from . import menupages as pg
 from . import container as dk
 from .atomic import write_json_atomic
 from .core import ROOT, Fail, all_servers, die, get_server, info, ok, save_setting, setting
-from .menupages import DEFAULT_PREFS, Row, Snapshot, fmt_age, plural
+from .menupages import DEFAULT_PREFS, PORTAL_DEFAULT, Row, Snapshot, fmt_age, plural
 from .resources import Sampler
 
 LOCK = ROOT / ".mc-menubar.lock"
@@ -32,6 +35,7 @@ STATE = ROOT / ".mc-menubar.json"
 LOG = ROOT / "logs" / "menubar.log"
 LOG_MAX = 512 * 1024   # a new icon starts a fresh log once the old one is bigger than this (the old one is kept as menubar.log.1)
 POLL_OPEN = 3          # seconds between samples while the popover is open
+POLL_BUSY = 1          # ... and while it is open and something is starting or stopping
 POLL_CLOSED = 15       # ... and while it is closed (the player count next to the icon stays fresh)
 POLL_SLOW = 30         # Docker, the VPN and the agent are asked this often; the answer is reused in between
 LINGER = 20            # the icon leaves this long after the last server stopped
@@ -41,6 +45,9 @@ BEAT_STALE = 45        # a state file that says "running" with no icon behind it
 REVIVE_MAX = 3         # the agent brings a dead icon back at most this many times ...
 REVIVE_WINDOW = 15 * 60  # ... within this many seconds
 IMPORT_CHECK = 30      # seconds a "does the new code import?" check may take
+FRESH_ENV = "MC_MENUBAR_FRESH"      # set for an icon that was started afresh because it sat behind the notch: it does not do it again
+PORTAL_WAIT = 0.7      # seconds mc serv's page on this Mac gets to answer
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
 LEAVING = False        # this process is on its way out on purpose (see mark_exit)
 
 
@@ -66,6 +73,59 @@ def toggle_pref(key):
     new = not bool(setting(key, DEFAULT_PREFS[key]))
     save_setting(key, new)
     return new
+
+
+# ---------- mc serv, the web portal beside this app ----------
+def clean_portal(text):
+    """"http://localhost:8080" from what a person typed, or None. Only an address on this Mac, with nothing after the port: it is
+    opened in the browser and asked over the loopback."""
+    text = str(text or "").strip()
+    if not text or len(text) > 100 or any(ch <= " " or ord(ch) > 126 for ch in text):
+        return None
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if parts.scheme not in ("http", "https") or host not in LOOPBACK or parts.username or parts.password:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment or port == 0:
+        return None
+    where = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{where}" + (f":{port}" if port else "")
+
+
+def portal_address():
+    """The address of mc serv as set, else the usual one."""
+    return clean_portal(setting("mcserve_url")) or PORTAL_DEFAULT
+
+
+def set_portal_address(text):
+    url = clean_portal(text)
+    if url is None:
+        raise Fail("Use an address on this Mac, like localhost:8080.")
+    save_setting("mcserve_url", url)
+    return url
+
+
+def portal_answers(url):
+    """Whether mc serv's page answers on 127.0.0.1. A plain short look, not core.http: that one retries, goes through a proxy and
+    reports the failure, and "not running" is the ordinary answer here."""
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        if parts.scheme == "https":                              # its own certificate is for its name, not for 127.0.0.1
+            socket.create_connection(("127.0.0.1", port), timeout=PORTAL_WAIT).close()
+            return True
+        fetch = urllib.request.build_opener(urllib.request.ProxyHandler({})).open       # no proxy: this Mac only
+        with fetch(f"http://127.0.0.1:{port}/api/healthz", timeout=PORTAL_WAIT) as reply:
+            data = json.loads(reply.read(1000))
+        return isinstance(data, dict) and data.get("status") == "ok"
+    except Exception:                                            # noqa: BLE001 - whatever is there, it is not mc serv answering
+        return False
 
 
 # ---------- collecting ----------
@@ -163,15 +223,22 @@ class Collector:
         self._slow = (net_quick(), None, bool(setting("vpn_desired")), {})
         self._slow_at = None
         self._slow_busy = False
+        self._portal = ""                                # mc serv's address while its page answers
         self._said = set()                               # read failures already logged (once each, not every 15 seconds)
 
     def _refresh_slow(self):
         try:
+            url = portal_address()
+            self._portal = url if portal_answers(url) else ""     # first: it is quick, Docker may not be
             self._slow = (net_info(), agent_state(), bool(setting("vpn_desired")), history())
         except Exception:                                # noqa: BLE001 - keep the last answer
             pass
         finally:
             self._slow_busy = False
+
+    def refresh_soon(self):
+        """The next snapshot asks again for what is otherwise asked every POLL_SLOW seconds (the popover just opened)."""
+        self._slow_at = None
 
     def _maybe_slow(self, now, force):
         if self._slow_busy or not (force or self._slow_at is None or now - self._slow_at >= POLL_SLOW):
@@ -185,14 +252,14 @@ class Collector:
         listed = backups.list_backups(s)
         whitelist = s.prop("white-list") == "true"
         return Row(
-            name=s.name, state=st.state, label=s.label + (" | managed by mcserve" if st.managed_by else ""), port=s.port,
+            name=s.name, state=st.state, label=s.label, port=s.port, mcserve=bool(st.managed_by),
             players=list(st.players),
             ops=[e.get("name", "") for e in s.json_list("ops.json")] if st.players else [],
             max_players=st.max_players, tps=st.tps, mspt=st.mspt, cpu=st.cpu_percent, ram_gb=st.ram_gb, ram_max_gb=st.ram_max_gb,
             uptime_s=st.uptime_s, busy=s.busy(), countdown=plan["action"] if plan else None,
             countdown_left=plan["at"] - time.time() if plan else None,
             last_backup=time.time() - listed[0].stat().st_mtime if listed else None, backups=len(listed),
-            whitelist=f"on | {len(s.json_list('whitelist.json'))} players" if whitelist else "off", addresses=addresses(s),
+            whitelist=f"on, {plural(len(s.json_list('whitelist.json')), 'player')}" if whitelist else "off", addresses=addresses(s),
             ops_count=len(s.json_list("ops.json")), banned_count=len(s.json_list("banned-players.json")),
             settings=server_settings(s))
 
@@ -205,8 +272,7 @@ class Collector:
             print(f"menubar problem: reading {s.name} failed: {type(error).__name__}: {error}", flush=True)
             errlog.record(error, ["menubar", "read", s.name])
         try:
-            managed = " | managed by mcserve" if s.owner(names) == "mcserve" else ""
-            return Row(name=s.name, state=s.state(names), label=s.label + managed, port=s.port)
+            return Row(name=s.name, state=s.state(names), label=s.label, port=s.port, mcserve=s.owner(names) == "mcserve")
         except Exception:                                # noqa: BLE001 - not even that: skip it like a server that vanished
             return None
 
@@ -229,7 +295,8 @@ class Collector:
         except Exception:                                # noqa: BLE001
             system = None
         net, agent_, wanted, hist = self._slow
-        return Snapshot(rows, net, system, agent_, wanted, time.time(), prefs(), hist)
+        return Snapshot(rows, net, system, agent_, wanted, time.time(), prefs(), hist, portal=self._portal,
+                        portal_address=portal_address())
 
 
 # ---------- buttons ----------
@@ -309,6 +376,14 @@ def _do(action, arg, how):
     if action == "dashboard":
         open_dashboard(arg or None)
         return ""
+    if action == "portal":
+        url = clean_portal(arg)
+        if url is None:
+            raise Fail("mc serv is not answering.")
+        subprocess.run(["open", url], capture_output=True)
+        return ""
+    if action == "address":
+        return f"mc serv address: {set_portal_address(arg)}"
     s = get_server(arg)
     QUIET.take()
     if action == "start":
@@ -345,7 +420,8 @@ def run_async(action, arg="", how="now", done=None):
     """Run a button off the main thread (a start or a backup takes minutes) and tell the user how it went."""
     def work():
         message = perform(action, arg, how)
-        quiet = action in ("copy", "dashboard") or (action == "set" and not isinstance(message, Failed) and "Restart" not in message)
+        quiet = not isinstance(message, Failed) and (action in ("copy", "dashboard", "portal", "address")
+                                                     or (action == "set" and "Restart" not in message))
         if message and not quiet:                        # a setting changes with every tap of a stepper: only a problem or a restart is news
             if (not isinstance(message, Failed) and action in CAT_NOTES and cat.wanted() and random.random() < CAT_NOTE_CHANCE):
                 message = f"{message}  {cat.tiny(CAT_NOTES[action])}"      # good news sometimes comes with a small cat
@@ -444,8 +520,8 @@ def mark_exit():
 
 
 def supervise(now=None):
-    """The agent calls this on every pass. If the icon died without saying goodbye (a crash, a kill) while a server or the VPN is
-    running, start it again: at most REVIVE_MAX times in REVIVE_WINDOW, so an icon that cannot stay up does not loop. Returns a
+    """The agent calls this on every pass. If the icon died without saying goodbye (a crash, a kill) and it is meant to stay, or a
+    server or the VPN is running, start it again: at most REVIVE_MAX times in REVIVE_WINDOW, so an icon that cannot stay up does not loop. Returns a
     sentence when it did something. Never raises."""
     try:
         now = time.time() if now is None else now
@@ -455,7 +531,7 @@ def supervise(now=None):
         if now - data.get("beat", 0) < BEAT_STALE:       # starting, or restarting into new code: give it a moment
             return None
         names = core.session_names()
-        if not (any(s.up(names) for s in all_servers()) or setting("vpn_desired")):
+        if not (setting("menubar_stay", True) or any(s.up(names) for s in all_servers()) or setting("vpn_desired")):
             mark("exited")                               # nothing to show, so it would have left by itself
             return None
         recent = [t for t in data.get("revived", []) if now - t < REVIVE_WINDOW]
@@ -477,7 +553,7 @@ def import_problem():
     None: an exec into a file that is half saved would end the icon, and nothing would bring it back. Runs a second Python, so it
     belongs on a side thread."""
     try:
-        r = subprocess.run([sys.executable, "-c", "import mcctl.menubar_mac"], cwd=ROOT, capture_output=True, text=True,
+        r = subprocess.run([sys.executable, "-c", "import mcctl.cli, mcctl.menubar_mac"], cwd=ROOT, capture_output=True, text=True,
                            timeout=IMPORT_CHECK, env={**os.environ, "PYTHONPATH": str(ROOT)})
     except subprocess.TimeoutExpired:
         return f"checking took too long (over {IMPORT_CHECK} s)"
@@ -529,7 +605,8 @@ def start(stay=False):
         ok(f"The menu bar icon is already running (pid {running_pid()}).")
         info("Not visible? Look at where it put itself: mc menubar status    Start it fresh: mc menubar restart")
         return show_hint()
-    if not stay and not any(s.up() for s in all_servers()) and not vpn_running():
+    stays = stay or bool(setting("menubar_stay", True))
+    if not stays and not any(s.up() for s in all_servers()) and not vpn_running():
         info("No server or VPN is on, so the icon would leave again in a moment. It appears by itself when either starts.")
         info("To keep it anyway: mc menubar --stay")
         return
@@ -543,7 +620,7 @@ def start(stay=False):
         for line in log_tail():
             info("  " + line)
         die(f"The menu bar icon stopped right after it started. Full log: {LOG.relative_to(ROOT)}")
-    ok(f"Menu bar icon started (pid {pid})." + (" It stays until you quit it from its menu." if stay else
+    ok(f"Menu bar icon started (pid {pid})." + (" It stays until you quit it from its menu." if stays else
                                                 " It leaves when the last server stops, or from its menu."))
     show_hint()
 
@@ -569,7 +646,7 @@ def status():
         info("The menu bar icon is not running. Show it: mc menubar --stay")
         if state.get("state") == "running":                  # it never said goodbye: a crash, or a kill
             info("It did not leave on purpose (a crash or a kill).")
-            info("The background agent starts it again within a minute while a server or the VPN is on.")
+            info("The background agent starts it again within a minute, if it stays with nothing running or a world or the VPN is on.")
         return False
     try:
         proc = psutil.Process(pid)
@@ -680,6 +757,33 @@ def stop():
     return stopped
 
 
+def restarted_itself():
+    """This process took the place of an icon (it exec'd into new code, keeping its pid), which can leave the new status item
+    unplaced behind the notch. An icon that was started afresh for that reason says no, so there is no loop."""
+    if os.environ.pop(FRESH_ENV, None):
+        return False
+    before = read_state()
+    return before.get("state") == "running" and before.get("pid") == os.getpid()
+
+
+def start_fresh(lock, stay=False):
+    """Hand over to a brand new icon process. None when it was started (this one should now end, without a goodbye); else the lock,
+    taken again, and this icon carries on."""
+    global LEAVING
+    LEAVING = True                                           # no more heartbeats: the state file is the new icon's now
+    try:
+        lock.close()
+        with open(LOG, "ab") as log:
+            subprocess.Popen([agent.python_bin(), "-m", "mcctl", "menubar", "run", *(["--stay"] if stay else [])], cwd=ROOT,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                             env={**os.environ, "PYTHONPATH": str(ROOT), FRESH_ENV: "1"})
+        return None
+    except Exception as e:                                   # noqa: BLE001 - staying behind the notch beats being gone
+        errlog.record(e, ["menubar", "fresh start"])
+        LEAVING = False
+        return acquire()
+
+
 def run(stay=False):
     """The icon's process (`mc menubar run`): holds the lock and runs the Cocoa loop until it is time to go."""
     if not platform.IS_MAC:
@@ -691,5 +795,6 @@ def run(stay=False):
         return info("The menu bar icon is already running.")
     core.set_reporter(QUIET)
     from . import menubar_mac                            # imported before the state file says "running": code that cannot even load is no crash to retry
+    restarted = restarted_itself()                       # before the state file is written over
     mark("running", os.getpid())
-    menubar_mac.main(lock, stay)
+    menubar_mac.main(lock, stay, restarted)

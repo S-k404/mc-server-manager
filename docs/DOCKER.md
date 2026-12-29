@@ -112,29 +112,32 @@ source allows packets arriving on the container's local-network interface "to re
   config only at start, so the agent rewrites the line and restarts the server (15 s warning) once the change has stood for two minutes and nobody is on; starting a
   server writes it first. `mc vpn voice` shows and repairs it; `mc vpn test` has five voice hops. Other UDP-only mods are still not forwarded. Players need the mod too.
 
-## Mod notes: a tiny local model that reads a mod's page (`mc llm`, `mc mods explain`)
-Off until `mc llm start`. That runs one container, `minecraft-llm` (the official `ollama/ollama` image), published on
-`127.0.0.1:11434` only, with its models in the Docker volume `minecraft-llm-models`, `--cap-drop ALL`, a 4 GB memory cap and
-`--restart unless-stopped`. The first start downloads about 1 GB (the model `qwen2.5:1.5b`; change it with `mc llm model <name>`,
-see ollama.com/library). Ollama checks every layer by sha256 and unloads the model by itself a few minutes after the last
-question, so it costs almost nothing while idle. Docker Desktop on a Mac has no GPU access, so it runs on the CPU.
+## The local model: mod notes and explanations (`mc llm`, `mc mods explain`)
+**Your own Ollama comes first, with no Docker.** When the Ollama app (or `ollama serve`) answers on `127.0.0.1:11434`, mc uses
+it: nothing is started and nothing is downloaded. `mc llm start` only remembers that you want the automatic notes. The default
+model is `qwen2.5:1.5b` (about 1 GB; get it with `ollama pull qwen2.5:1.5b`, or pick another with `mc llm model <name>`).
 
-- After `mc mods add <slug>` (or the Mods tab's install button) the page of **each mod you asked for** is read, not its
-  dependencies and not the starter mods of a new server, and a note is printed: one sentence on what it does, and what you must do
-  after installing, with the sentence from the page that says so. `mc mods explain <name>` (and the Mods tab's "Explain" button)
-  does the same for any Modrinth slug, installed mod or hand-added jar (it uses the jar's own `description`). `mc llm notes off`
-  stops the automatic notes; answers are cached in `.mc-modnotes.json` per page and model.
+**The Docker copy is only the fallback**, for a machine with no Ollama of its own. `mc llm start` then runs one container,
+`minecraft-llm` (the official `ollama/ollama` image), published on `127.0.0.1:11434` only, with its models in the Docker volume
+`minecraft-llm-models`, `--cap-drop ALL`, a 4 GB memory cap and `--restart unless-stopped`; the first start downloads the image
+and the model. It is never started while something already answers on 11434, or while Ollama is installed but not open (open
+the app instead). Docker Desktop on a Mac has no GPU access, so this copy runs on the CPU.
+
+- `mc llm stop` stops mc using the model and removes mc's own container. It never stops your Ollama.
+- mc never downloads a model unless you ask. Models that only make embeddings, and Ollama's "cloud" models (they run on
+  Ollama's servers), are refused. Requests to the model never go through a proxy.
+- After `mc mods add <slug>` (or the Mods tab's install button) the page of **each mod you asked for** is read, and a note is
+  printed: one sentence on what it does, and what you must do after installing, with the sentence from the page that says so.
+  `mc mods explain <name>` (and the Mods tab's "Explain" button) does the same on demand. `mc llm notes off` stops the automatic
+  notes; answers are cached in `.mc-modnotes.json` per page and model.
 - **A tiny model makes things up, so its answers are checked in code:** a setup step is shown only if the model's quote is really
   on the page, a port only if that number is on the page, and whether players must install the mod too is never asked of the
-  model (Modrinth states it). Mod pages are untrusted text; the answer is only displayed, never run.
+  model (Modrinth states it).
+- mc serv asks the same model (through `mc api explain` and `mc api suggest`) about mods, crashes, settings and problems. Logs
+  and mod pages are untrusted: chat lines are not sent, advice to drop a protection or delete things is cut from answers, and a
+  suggestion can only change a setting on a short list, checked by mc's own rules, and only when a person applies it.
 - **It can only say what the page says.** Simple Voice Chat's own README says just "this mod requires special setup on the server,
-  read the wiki", so the model can flag that but cannot name the port. For that mod `mc mods doctor` has a separate deterministic
-  check (its config file, UDP port, `bind_address` vs `server-ip`, whether anything listens on the port, Docker runtime, the
-  Proton path), written from the mod's source.
-- **Not verified live** (needs Docker and the model registry): a real model's answers, the default model name, and the speed on
-  your Mac. The tests use a local HTTP server that imitates Ollama's documented `/api/chat`, `/api/tags` and `/api/pull`.
-- Docker Desktop's built-in model runner (`docker model`) is a possible alternative that can use the Mac's GPU; it was not used
-  because it is a newer, optional Docker feature and a plain container works on any Docker, including the Linux VPS.
+  read the wiki", so the model can flag that but cannot name the port. For that mod `mc mods doctor` has a separate check.
 
 ## Share modes: hidden, or a local name (`mc share mode hidden|local`)
 Until you choose, nothing changes: the invite shows the Wi-Fi address. The choice is machine-wide (the `share_mode` setting) and applies
@@ -162,6 +165,14 @@ when a server next starts (`mc` says which running servers need a restart; `mc -
   `mc doctor` sends a real Minecraft status request through the forwarder container and reports whether the server answered; if it doesn't, it
   suggests `mc share mode local`. Never verified on a real Mac yet.
 - `mc doctor` in hidden mode wants the opposite of before: the server must NOT be reachable on the Wi-Fi address.
+
+**Friends on my Wi-Fi** (a switch per world, off by default, used by mc serv): the world and its console listen on `127.0.0.1`
+only, and a small relay opens just the game port and the voice chat port on this Mac's Wi-Fi address. It opens only while the
+world runs, the whitelist is on and the share mode isn't `hidden`; switching it off closes it at once. A world with unpaid accounts
+and EasyAuth also needs `session-timeout=-1` in `config/EasyAuth/main.conf` (then a restart): EasyAuth remembers a login by address,
+and here all players share one. Once a world's switch has
+been used, switched off means closed, whatever the share mode. Because of the relay every Wi-Fi player reaches the server from
+this Mac's address, so IP bans don't work for them: ban by name.
 
 ## LAN play while a Mac-wide VPN is on
 With ProtonVPN's own app on, friends on the Wi-Fi can't reach this Mac unless Proton's **Allow LAN connections** is on

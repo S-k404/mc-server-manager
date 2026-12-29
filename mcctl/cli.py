@@ -13,7 +13,7 @@ from rich.text import Text
 
 from . import admin_actions, alerts, backups, cat, chat, curseforge, errlog, health, worlds, resourcepack, share as sharing, support, container, core, countdown, datapacks, events, game, llm, loaders, metrics, modconfig, moddoctor, modmeta, modnotes, moderation, mods, network, platform, players, pregen, provision, repair, servers, settings_schema, tune, voice, vpn
 from . import speedtest as speed
-from .core import TMUX, Fail, all_servers, default_server_name, die, get_server, session_names
+from .core import TMUX, Fail, all_servers, default_server_name, die, get_server, session_names, tmux_env
 from .resources import Sampler, fmt_uptime
 
 console = Console(highlight=False)
@@ -364,12 +364,13 @@ def servers_cmd(names: bool = typer.Option(False, "--names", hidden=True)):
         t.add_column(col)
     for s in all_:
         st = s.state(sessions=sessions)
+        note = {"mcserve": " [dim]managed by mcserve[/]", "elsewhere": " [dim]outside mc's tmux[/]"}.get(s.owner(sessions), "")
         count = "-"
         if st == "running":
             count = str(len(players.online(s)))
         t.add_row("[cyan]*[/]" if s.name == default else "", s.name + (" [dim](docker)[/]" if s.docker else ""),
                   s.label, str(s.port),
-                  f"{s.inst.ram_gb}G", state_text(st) + (" [dim]managed by mcserve[/]" if s.owner(sessions) == "mcserve" else ""),
+                  f"{s.inst.ram_gb}G", state_text(st) + note,
                   count)
     console.print(t)
     if len(all_) > 1:
@@ -805,6 +806,9 @@ def console_cmd():
     if s.owner() == "mcserve":
         die(f"'{s.name}' runs under mcserve, so its console is in the mcserve portal. "
             f"One command at a time still works: mc -s {s.name} cmd list")
+    where = s.elsewhere()
+    if where:
+        die(f"{where} One command at a time still works: mc -s {s.name} cmd list")
     console.print("[dim]Tip: plain [bold]mc[/bold] shows this console next to live status, players, files and more.[/]")
     if s.docker:
         console.print(f"Opening '{s.name}' console (Docker). Type commands; leave it running with [bold]Ctrl-c[/].")
@@ -816,8 +820,9 @@ def console_cmd():
         os.execv(path, [path, "attach", "--sig-proxy=false", s.container])
     if platform.IS_WIN:
         return _windows_console_attach(s)
-    console.print(f"Opening '{s.name}' console. Leave it running with [bold]Ctrl-b then d[/].")
-    os.execv(TMUX, [TMUX, "attach", "-t", f"={s.session}"])
+    keys = "Ctrl-b, Ctrl-b, then d" if os.environ.get("TMUX") else "Ctrl-b then d"      # inside another tmux the first goes to it
+    console.print(f"Opening '{s.name}' console. Leave it running with [bold]{keys}[/].")
+    os.execve(TMUX, [TMUX, "attach", "-t", f"={s.session}"], tmux_env())
 
 
 @app.command("runtime")
@@ -1112,6 +1117,13 @@ def help_cmd(topic: Optional[List[str]] = typer.Argument(None, autocompletion=co
 
 app.command("list-commands", hidden=True)(commands_cmd)
 app.command("list", hidden=True)(commands_cmd)
+
+
+@app.command("api", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def api_cmd(ctx: typer.Context, verb: str = typer.Argument("")):
+    """(for other programs on this Mac) One request, answered as one JSON object. Arguments come as JSON on stdin."""
+    from . import api                        # imported here: only this command needs it
+    raise typer.Exit(api.main(verb, ctx.args))
 
 
 @app.command("docs", hidden=True)
@@ -1742,7 +1754,7 @@ def mods_update():
 
 @mods_app.command("explain")
 def mods_explain(name: str = typer.Argument(..., help="A Modrinth slug, or a mod/jar that is installed.")):
-    """Have the tiny local model read a mod's page and say what it does and what setup it needs (needs: mc llm start)."""
+    """Have the small local model read a mod's page and say what it does and what setup it needs (uses your Ollama)."""
     s = one()
     if console.is_terminal:
         with circle_status(f"Analyzing mod '{name}' with local AI..."):
@@ -2169,15 +2181,20 @@ def world_duplicate(new: str = typer.Argument(..., help="Name of the new server.
 
 @world_app.command("new")
 def world_new(seed: Optional[str] = typer.Option(None, "--seed", help="Any text or number; empty = random."),
-              kind: str = typer.Option("normal", "--type", help=f"One of: {', '.join(worlds.WORLD_TYPES)}."),
-              name: Optional[str] = typer.Option(None, "--name", help="A new world folder name.")):
+              kind: str = typer.Option("normal", "--type", help=f"One of: {', '.join(worlds.WORLD_TYPES)}, or same (keep level-type)."),
+              name: Optional[str] = typer.Option(None, "--name", help="A new world folder name."),
+              same_seed: bool = typer.Option(False, "--same-seed", help="Use the present world's seed again (not shown)."),
+              backup: bool = typer.Option(True, "--backup/--no-backup", help="First make a full backup zip and check it."),
+              keep_datapacks: bool = typer.Option(True, "--keep-datapacks/--no-datapacks",
+                                                  help="Copy the world's data packs into the new one.")):
     """Put the world aside (into backups/) and make a new one the next time the server starts. Stop the server first."""
     s = one()
+    more = {"same_seed": same_seed, "backup": backup, "keep_datapacks": keep_datapacks}
     if console.is_terminal:
         with circle_status(f"Setting up new world for '{s.name}'..."):
-            worlds.new_world(s, seed, kind, name)
+            worlds.new_world(s, seed, kind, name, **more)
     else:
-        worlds.new_world(s, seed, kind, name)
+        worlds.new_world(s, seed, kind, name, **more)
 
 
 def compact_one(s, dry_run: bool = False, no_backup: bool = False, upgrade: bool = False):
@@ -3017,8 +3034,8 @@ def vpn_logs(which: str = typer.Argument("vpn", help="vpn | forward"),
     console.print(vpn.logs(name, lines), markup=False)
 
 
-llm_app = typer.Typer(help="A tiny local language model, in Docker, that reads a new mod's page and tells you what setup "
-                           "it needs. Off until `mc llm start`.")
+llm_app = typer.Typer(help="A small language model on this Mac (your own Ollama, or a copy in Docker) that reads a new "
+                           "mod's page and explains things. mc only ever shows what it says.")
 app.add_typer(llm_app, name="llm")
 
 
@@ -3027,34 +3044,43 @@ def llm_default(ctx: typer.Context):
     if ctx.invoked_subcommand is not None:
         return
     st = llm.status()
-    if not st["docker"]:
-        return console.print("[yellow]![/] Docker isn't running (or isn't installed).")
-    if not st["enabled"]:
-        return console.print("Local model: off. Start it once (about 1 GB, runs in Docker): [bold]mc llm start[/]")
-    console.print(f"Local model {state_text('running' if st['ready'] else 'stopped')}"
-                  f"  ({llm.CONTAINER}, {llm.HOST}:{llm.PORT}, this Mac only)", markup=True)
-    console.print(f"Model: {st['model']}  " + ("(downloaded)" if st["model_present"] else "(not downloaded yet: mc llm start)"),
-                  markup=False)
-    console.print("Notes on new mods: " + ("on" if st["notes"] else "off  (mc llm notes on)"), markup=False)
+    if not st["allowed"]:
+        console.print("Local model: off (mc has stopped using it). Turn it on: [bold]mc llm start[/]")
+    elif not st["ready"] and st["host_installed"]:
+        console.print("Local model: not running. Open the Ollama app on this Mac.")
+    elif not st["ready"]:
+        console.print("Local model: not running. mc uses the Ollama app when it is open. Without Ollama, "
+                      "[bold]mc llm start[/] runs a copy in Docker (about 1 GB).")
+    else:
+        where = "a copy in Docker (" + llm.CONTAINER + ")" if st["source"] == "docker" else "the Ollama on this Mac"
+        console.print(f"Local model {state_text('running')}  ({where}, {llm.HOST}:{llm.PORT}, this Mac only)", markup=True)
+    missing = "mc llm start" if st["source"] == "docker" else f"ollama pull {st['model']}"
+    console.print(f"Model: {st['model']}" + ("" if not st["ready"] else "  (downloaded)" if st["model_present"]
+                                             else f"  (not downloaded yet: {missing})"), markup=False)
+    others = [m for m in st["models"] if m != st["model"]]
+    if others:
+        console.print("Also downloaded: " + ", ".join(others) + "   (change with: mc llm model <name>)", markup=False)
+    console.print("Notes on new mods: " + ("off  (mc llm notes on)" if not st["notes"] else
+                                           "on" if st["enabled"] else "off until you run: mc llm start"), markup=False)
 
 
 @llm_app.command("start")
 def llm_start():
-    """Start the model container (first time: downloads its image and the model, about 1 GB)."""
-    with circle_status("Starting local AI model container..."):
+    """Use the Ollama on this Mac. Without one, run a copy in Docker (first time: downloads about 1 GB)."""
+    with circle_status("Starting the local model..."):
         llm.start()
 
 
 @llm_app.command("stop")
 def llm_stop():
-    """Stop it. Downloaded models stay in the Docker volume."""
-    with circle_status("Stopping local AI model container..."):
+    """Stop using the model. Removes mc's own Docker copy only; your Ollama app is left running."""
+    with circle_status("Stopping the local model..."):
         llm.stop()
 
 
 @llm_app.command("model")
 def llm_model(name: Optional[str] = typer.Argument(None, help="e.g. qwen2.5:1.5b or llama3.2:1b")):
-    """Show or change the model (see ollama.com/library; a small one is plenty)."""
+    """Show or change the model (see ollama.com/library; a small one is plenty). Nothing is downloaded."""
     if name is None:
         return console.print(f"Model: {llm.model()}", markup=False)
     llm.set_model(name)
@@ -3393,7 +3419,7 @@ def deploy(remote_name: str = typer.Argument(..., metavar="REMOTE", help="A save
 
 
 # ---------- tool-wide config ----------
-config_app = typer.Typer(help="Tool-wide settings (CurseForge API key, etc.).")
+config_app = typer.Typer(help="Tool-wide settings (CurseForge API key, where mc serv is).")
 app.add_typer(config_app, name="config")
 
 
@@ -3401,6 +3427,17 @@ app.add_typer(config_app, name="config")
 def config_cf_key(key: Optional[str] = typer.Argument(None, help="CurseForge API key from console.curseforge.com, or 'clear' to remove.")):
     """Set, view or clear the CurseForge API key (stored securely in .mc-settings.json with 0600 permissions)."""
     mods_curseforge_key(key)
+
+
+@config_app.command("mcserve-url")
+def config_mcserve_url(url: Optional[str] = typer.Argument(None, help="Address of mc serv on this Mac, such as localhost:8081, or 'clear' for the usual one.")):
+    """Show or change where mc looks for mc serv (the menu bar's "Open mc serv" uses it). This Mac's addresses only."""
+    from . import menubar
+    if url is None:
+        console.print(f"mc looks for mc serv at {menubar.portal_address()}")
+    else:
+        saved = menubar.set_portal_address(menubar.PORTAL_DEFAULT if url == "clear" else url)
+        console.print(f"{GOOD} mc serv address saved: {saved}")
 
 
 # ---------- dashboard ----------

@@ -155,6 +155,7 @@ def fix(s, items=None, say=None):
         return []
     if s.up():
         raise Fail(f"'{s.name}' is running. Stop it first (mc -s {s.name} stop), then run this again.")
+    s.refuse_if_port_answers()
     done = []
     for item in todo:
         if item.action[0] == "aside":

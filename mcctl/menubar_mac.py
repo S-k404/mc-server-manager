@@ -1,12 +1,14 @@
-"""The menu bar icon's Cocoa side (macOS, PyObjC). It draws what menupages.py describes and passes clicks to menubar.py.
+"""The menu bar icon's Cocoa side (macOS, PyObjC). It draws what menupages.py describes and passes clicks and keys to menubar.py.
 
-  * the status item: the grass block (menuicon.py) with a status dot, and the number of players beside it
-  * click: a popover laid out like a small game menu: the grass block and a one-line headline, a hotbar of square page slots
-    (menupages.PAGES), the page's rows in rounded cards (XP-bar gauges, pixel heads, toggle switches), and two wide buttons
-  * right click: a small menu (dashboard, player count, quit)
+  * the status item: the grass block (menuicon.py) with a status dot (a triangle after a crash), and the number of players beside it
+  * click: a popover with a world picker on top, four named tabs (Overview, Players, Settings, More), the page's rows in rounded
+    cards, and Open Dashboard / Open mc serv / Quit at the bottom. Rows and buttons light up under the pointer and have a tip,
+    the arrow keys, Return and Esc work, and VoiceOver gets an element for every region
+  * a button says what it is doing at once, then shows a tick or why it failed
+  * right click: a small menu (dashboard, mc serv, player count, keep the icon, quit)
 
 Every helper method on an Objective-C class is marked @objc.python_method; the Objective-C names are the ones with underscores.
-A drawing or click handler that throws is logged by PyObjC (logs/menubar.log) and the icon carries on.
+Everything AppKit calls runs inside guard(): a handler that throws is logged (logs/menubar.log) and the icon carries on.
 """
 import contextlib
 import os
@@ -18,17 +20,20 @@ import traceback
 
 import AppKit
 import objc
-from AppKit import (NSAlert, NSAppearance, NSApplication, NSAttributedString, NSBezierPath, NSColor, NSCursor, NSEvent, NSFont, NSImage,
-                    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPopover, NSStatusBar, NSView,
-                    NSViewController, NSWindow)
+from AppKit import (NSAccessibilityElement, NSAlert, NSAppearance, NSApplication, NSAttributedString, NSBezierPath, NSColor, NSCursor,
+                    NSEvent, NSFont, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPopover,
+                    NSStatusBar, NSTextField, NSTrackingArea, NSView, NSViewController, NSWindow)
 from Foundation import NSMakePoint, NSMakeRect, NSNotificationCenter, NSObject, NSZeroRect
 from PyObjCTools import AppHelper
 
 from . import agent, cat, errlog, menubar, menuicon, platform
 from . import menupages as pg
+from . import remote, uuidmigrate  # noqa: F401 - loaded now, not at the first click: an icon held on old code stays on it
 
-PAD = pg.PAD                      # inside a card: the left and right edge of the text (titles and section labels start there too)
+PAD = pg.PAD                      # inside a card: the left and right edge of the text
+TEXT, NAME, BIG = 13, 14, 18      # text sizes: rows, names, the state in the Overview's card
 LABEL_W = 100                     # the label column of a row
+KEYS = {123: "left", 124: "right", 125: "down", 126: "up", 48: "next", 36: "press", 76: "press", 49: "press", 53: "escape"}
 
 NSTextAlignmentLeft, NSTextAlignmentCenter, NSTextAlignmentRight = (AppKit.NSTextAlignmentLeft, AppKit.NSTextAlignmentCenter,
                                                                     AppKit.NSTextAlignmentRight)   # not the same numbers as on iOS
@@ -94,14 +99,15 @@ _tinted = {}
 
 
 def tinted(name, color_name, points=12):
-    """A symbol painted in one of NSColor's dynamic colours (template images would draw black)."""
+    """A symbol painted in one of NSColor's dynamic colours (template images would draw black). Two names, "white|systemRed...",
+    paint the mark inside a filled symbol and the shape around it."""
     key = (name, color_name, points)
     if key not in _tinted:
         img = symbol(name)
         if img is not None:
             try:
                 size = NSImageSymbolConfiguration.configurationWithPointSize_weight_(points, AppKit.NSFontWeightMedium)
-                paint = NSImageSymbolConfiguration.configurationWithPaletteColors_([getattr(NSColor, color_name)()])
+                paint = NSImageSymbolConfiguration.configurationWithPaletteColors_([getattr(NSColor, c)() for c in color_name.split("|")])
                 img = img.imageWithSymbolConfiguration_(size.configurationByApplyingConfiguration_(paint))
             except Exception:                                      # noqa: BLE001 - an untinted glyph beats none
                 pass
@@ -117,28 +123,40 @@ def path_of(points, k=1.0):
     return path
 
 
+def fill_polygon(points, k, color):
+    color.setFill()
+    path_of(points, k).fill()
+
+
 def paint_cube(size, level, dot):
     """Draw the grass block into the current graphics context, `size` points wide."""
     k = size / menuicon.SIZE
     for face in menuicon.FACES:
-        srgb(menuicon.face_color(face)).setFill()
-        path_of(menuicon.face_polygon(face), k).fill()
+        fill_polygon(menuicon.face_polygon(face), k, srgb(menuicon.face_color(face)))
         for poly, rgb in menuicon.texels(face):
-            srgb(rgb).setFill()
-            path_of(poly, k).fill()
+            fill_polygon(poly, k, srgb(rgb))
     NSColor.colorWithSRGBRed_green_blue_alpha_(0, 0, 0, 0.55).setStroke()
     edge = path_of(menuicon.OUTLINE, k)
     edge.setLineWidth_(0.6 * k)
     edge.setLineJoinStyle_(AppKit.NSLineJoinStyleRound)
     edge.stroke()
-    if dot:
-        cx, cy, r = menuicon.BADGE
-        circle = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect((cx - r) * k, (cy - r) * k, 2 * r * k, 2 * r * k))
-        level_color(level).setFill()
-        circle.fill()
-        NSColor.colorWithSRGBRed_green_blue_alpha_(0, 0, 0, 0.45).setStroke()
-        circle.setLineWidth_(menuicon.BADGE_RING * k)
-        circle.stroke()
+    if not dot:
+        return
+    cx, cy, r = menuicon.BADGE
+    if level == "bad":                                      # a crash is a triangle with "!": told apart without its colour
+        badge = path_of(menuicon.CRASH_BADGE, k)
+    else:
+        badge = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect((cx - r) * k, (cy - r) * k, 2 * r * k, 2 * r * k))
+    level_color(level).setFill()
+    badge.fill()
+    NSColor.colorWithSRGBRed_green_blue_alpha_(0, 0, 0, 0.5).setStroke()
+    badge.setLineWidth_(menuicon.BADGE_RING * k)
+    badge.setLineJoinStyle_(AppKit.NSLineJoinStyleRound)
+    badge.stroke()
+    if level == "bad":
+        for x, y, w, h in menuicon.CRASH_MARK:
+            NSColor.whiteColor().setFill()
+            NSBezierPath.fillRect_(NSMakeRect(x * k, y * k, w * k, h * k))
 
 
 _images = {}
@@ -211,42 +229,90 @@ def stroke_round(x, y, w, h, radius, color, width=1.0):
     path.stroke()
 
 
-def draw_button(r, label, symbol_name, down=False, primary=False, enabled=True):
-    """A wide rounded button with a glyph and a word, drawn in the region's own rectangle."""
-    if primary and enabled:
-        fill, color_name = NSColor.systemGreenColor().colorWithAlphaComponent_(0.8 if down else 1.0), "whiteColor"
+def label_color():
+    return NSColor.labelColor()
+
+
+def quiet_color():
+    return NSColor.secondaryLabelColor()
+
+
+def shade_for(state, idle=0.07):
+    """A fill for something that can be clicked: stronger under the pointer, stronger still while pressed."""
+    return soft({"down": 0.18, "hover": 0.13}.get(state, idle))
+
+
+def draw_status(cx, cy, r, level):
+    """The state as a shape and a colour: a triangle with "!" for a crash, a hollow ring for off, else a filled dot."""
+    if level == "bad":
+        top, base, half = cy - r - 1.0, cy + r - 0.5, r + 1.5                                   # y grows downwards here
+        level_color(level).setFill()
+        path_of(((cx, top), (cx + half, base), (cx - half, base))).fill()
+        NSColor.whiteColor().setFill()
+        NSBezierPath.fillRect_(NSMakeRect(cx - 0.9, cy - r + 2.0, 1.8, r - 0.8))
+        NSBezierPath.fillRect_(NSMakeRect(cx - 0.9, base - 2.8, 1.8, 1.8))
+    elif level == "off":
+        stroke_round(cx - r, cy - r, 2 * r, 2 * r, r, quiet_color(), 1.6)
     else:
-        fill, color_name = soft(0.14 if down and enabled else 0.07), "labelColor" if enabled else "tertiaryLabelColor"
+        fill_round(cx - r, cy - r, 2 * r, 2 * r, r, level_color(level))
+
+
+def draw_chevron(name, cx, cy, size=11):
+    glyph = tinted(name, "secondaryLabelColor", size)
+    if glyph is not None:
+        draw_symbol(glyph, cx, cy, size)
+
+
+def draw_button(r, label, symbol_name, state=None, primary=False, enabled=True):
+    """A rounded button with a glyph and a word, drawn in the region's own rectangle. The primary one is tinted green."""
+    color_name = "labelColor" if enabled else "secondaryLabelColor"
+    state = state if enabled else None
+    if primary and enabled:
+        fill = NSColor.systemGreenColor().colorWithAlphaComponent_({"down": 0.55, "hover": 0.45}.get(state, 0.32))
+    else:
+        fill = shade_for(state, 0.08 if enabled else 0.04)
     fill_round(r.x, r.y, r.w, r.h, 8, fill)
-    if not primary:
-        stroke_round(r.x, r.y, r.w, r.h, 8, soft(0.09))
-    fnt = font(12, AppKit.NSFontWeightMedium)
-    glyph = tinted(symbol_name, color_name)
+    stroke_round(r.x, r.y, r.w, r.h, 8, NSColor.systemGreenColor() if primary and enabled else soft(0.14 if enabled else 0.08))
+    fnt = font(TEXT, AppKit.NSFontWeightMedium)
     word = text_width(label, fnt)
-    total = word + (18 if glyph is not None else 0)
-    x = r.x + (r.w - total) / 2
+    glyph = tinted(symbol_name, color_name) if word + 26 <= r.w else None                  # a narrow button keeps its word
+    total = word + (19 if glyph is not None else 0)
+    x = r.x + max(4, (r.w - total) / 2)
     if glyph is not None:
         draw_symbol(glyph, x + 7, r.y + r.h / 2, 14)
-    draw_text(label, x + (18 if glyph is not None else 0), r.y, word + 4, r.h, fnt, getattr(NSColor, color_name)())
+        x += 19
+    draw_text(label, x, r.y, min(word + 4, r.x + r.w - x), r.h, fnt, getattr(NSColor, color_name)())
 
 
 # ---------- painting the blocks of a page ----------
 def paint_section(view, p):
-    draw_text(p.block.label.upper(), PAD, p.y + p.h - 20, pg.PAGE_W - PAD, 16, font(10, AppKit.NSFontWeightSemibold),
-              NSColor.tertiaryLabelColor(), kern=0.8)
+    draw_text(p.block.label, PAD, p.y + p.h - 21, pg.PAGE_W - PAD, 18, font(TEXT, AppKit.NSFontWeightSemibold), quiet_color())
+
+
+def paint_banner(view, p):
+    b = p.block
+    fill_round(0, p.y, pg.PAGE_W, p.h - 4, 8, level_color(b.level).colorWithAlphaComponent_(0.16))
+    mid = p.y + (p.h - 4) / 2
+    draw_status(PAD + 5, mid, 5.5, b.level)
+    draw_text(b.label, PAD + 18, p.y, pg.PAGE_W - 2 * PAD - 32, p.h - 4, font(TEXT, AppKit.NSFontWeightMedium), label_color())
+    if b.action:
+        draw_chevron("chevron.right", pg.PAGE_W - PAD - 4, mid)
 
 
 def paint_kv(view, p):
     b = p.block
     flashed = bool(b.copy) and view.flash == b.copy
-    shown, fnt = ("Copied" if flashed else b.value), font(12, digits=True)
-    label_w = max(LABEL_W, min(text_width(b.label, font(12)) + 12, 150))      # "Operators and bans" must not be cut to "Operators and ..."
-    room = pg.PAGE_W - 2 * PAD - label_w
+    shown, fnt = ("Copied" if flashed else b.value), font(TEXT, digits=True)
+    label_w = max(LABEL_W, min(text_width(b.label, font(TEXT)) + 12, 170))
+    mark = "checkmark" if flashed else "doc.on.doc" if b.copy else "chevron.right" if b.action else None
+    right = pg.PAGE_W - PAD - (22 if mark else 0)
+    room = right - PAD - label_w
     if b.level and not flashed:
-        fill_round(pg.PAGE_W - PAD - min(text_width(shown, fnt), room - 14) - 13, p.y + p.h / 2 - 3.5, 7, 7, 3.5, level_color(b.level))
-    draw_text(b.label, PAD, p.y, label_w, p.h, font(12), NSColor.secondaryLabelColor())
-    draw_text(shown, PAD + label_w, p.y, room, p.h, fnt, NSColor.controlAccentColor() if flashed else NSColor.labelColor(),
-              NSTextAlignmentRight)
+        fill_round(right - min(text_width(shown, fnt), room - 14) - 13, p.y + p.h / 2 - 3.5, 7, 7, 3.5, level_color(b.level))
+    draw_text(b.label, PAD, p.y, label_w, p.h, font(TEXT), quiet_color())
+    draw_text(shown, PAD + label_w, p.y, room, p.h, fnt, label_color(), NSTextAlignmentRight)
+    if mark:
+        draw_chevron(mark, pg.PAGE_W - PAD - 7, p.y + p.h / 2, 13)
 
 
 XP_SEGMENTS = 24
@@ -255,15 +321,15 @@ XP_SEGMENTS = 24
 def paint_bar(view, p):
     """A gauge drawn like the game's experience bar: a row of small blocks, lit from the left."""
     b = p.block
-    draw_text(b.label, PAD, p.y + 3, LABEL_W, 18, font(12), NSColor.secondaryLabelColor())
-    draw_text(b.value, PAD + LABEL_W, p.y + 3, pg.PAGE_W - 2 * PAD - LABEL_W, 18, font(12, digits=True), NSColor.labelColor(),
+    draw_text(b.label, PAD, p.y + 4, LABEL_W, 19, font(TEXT), quiet_color())
+    draw_text(b.value, PAD + LABEL_W, p.y + 4, pg.PAGE_W - 2 * PAD - LABEL_W, 19, font(TEXT, digits=True), label_color(),
               NSTextAlignmentRight)
-    gap = 1.5
+    gap = 2.0
     seg = (pg.PAGE_W - 2 * PAD - gap * (XP_SEGMENTS - 1)) / XP_SEGMENTS
     lit = min(XP_SEGMENTS, max(1 if b.frac > 0 else 0, round(b.frac * XP_SEGMENTS)))
     color = level_color(b.level)
     for i in range(XP_SEGMENTS):
-        fill_round(PAD + i * (seg + gap), p.y + 25, seg, 6, 1, color if i < lit else soft(0.10))
+        fill_round(PAD + i * (seg + gap), p.y + 28, seg, 6, 1, color if i < lit else soft(0.12))
 
 
 def draw_bars(values, x, y, w, h, color, count=30, gap=1.5):
@@ -272,7 +338,7 @@ def draw_bars(values, x, y, w, h, color, count=30, gap=1.5):
     top = max(max(values, default=0), 1e-9)
     shown = list(values)[-count:]
     for i in range(count):
-        fill_round(x + i * (seg + gap), y + h - 1.5, seg, 1.5, 0.5, soft(0.10))              # the floor, where there is no sample yet
+        fill_round(x + i * (seg + gap), y + h - 1.5, seg, 1.5, 0.5, soft(0.12))              # the floor, where there is no sample yet
     for i, v in enumerate(shown):
         height = max(2.0, v / top * h)
         fill_round(x + (count - len(shown) + i) * (seg + gap), y + h - height, seg, height, 1, color)
@@ -283,54 +349,51 @@ def paint_hero(view, p):
     b = p.block
     h = p.h - 8
     fill_round(0, p.y, pg.PAGE_W, h, 8, soft(0.055))
-    stroke_round(0, p.y, pg.PAGE_W, h, 8, soft(0.09))
-    fill_round(PAD, p.y + 17, 9, 9, 4.5, level_color(b.level))
-    big = font(18, AppKit.NSFontWeightSemibold, digits=True)             # even digits: a countdown doesn't make the chart twitch
+    stroke_round(0, p.y, pg.PAGE_W, h, 8, soft(0.10))
+    draw_status(PAD + 6, p.y + 21, 6.5, b.level)
+    big = font(BIG, AppKit.NSFontWeightSemibold, digits=True)             # even digits: a countdown doesn't make the chart twitch
     chart = pg.hero_chart(text_width(b.label, big)) if b.values else None
     word_room = (chart[0] - pg.HERO_CHART_GAP if chart else pg.PAGE_W - PAD) - (PAD + pg.HERO_DOT)
-    draw_text(b.label, PAD + pg.HERO_DOT, p.y + 8, word_room, 26, big, NSColor.labelColor())
-    draw_text(b.value, PAD, p.y + 38, 160, 22, font(11), NSColor.secondaryLabelColor())
+    draw_text(b.label, PAD + pg.HERO_DOT, p.y + 8, word_room, 26, big, label_color())
+    draw_text(b.value, PAD, p.y + 38, (pg.HERO_CHART_X if chart else pg.PAGE_W) - 2 * PAD, 20, font(TEXT), quiet_color())
     if chart:
         x, w, gap = chart
-        draw_bars(b.values, x, p.y + 14, w, 26, level_color("good"), gap=gap)
-        tag_x = pg.HERO_CHART_X
-        draw_text(b.tag, tag_x, p.y + 44, pg.PAGE_W - tag_x - PAD, 14, font(9), NSColor.tertiaryLabelColor(), NSTextAlignmentRight)
+        draw_bars(b.values, x, p.y + 9, w, 26, level_color("good"), gap=gap)
+        draw_text(b.tag, pg.HERO_CHART_X, p.y + 40, pg.PAGE_W - pg.HERO_CHART_X - PAD, 18, font(TEXT), quiet_color(),
+                  NSTextAlignmentRight)
 
 
 def paint_spark(view, p):
     b = p.block
-    draw_text(b.label, PAD, p.y + 3, LABEL_W, 16, font(12), NSColor.secondaryLabelColor())
-    draw_text(b.value, PAD + LABEL_W, p.y + 3, pg.PAGE_W - 2 * PAD - LABEL_W, 16, font(12, digits=True), NSColor.labelColor(),
+    draw_text(b.label, PAD, p.y + 3, LABEL_W, 18, font(TEXT), quiet_color())
+    draw_text(b.value, PAD + LABEL_W, p.y + 3, pg.PAGE_W - 2 * PAD - LABEL_W, 18, font(TEXT, digits=True), label_color(),
               NSTextAlignmentRight)
-    draw_bars(b.values, PAD, p.y + 21, pg.PAGE_W - 2 * PAD, 12, level_color(b.level))
+    draw_bars(b.values, PAD, p.y + 23, pg.PAGE_W - 2 * PAD, 12, level_color(b.level))
 
 
 def paint_stepper(view, p):
     """[ - ] value [ + ]: the two buttons are the block's regions; a button at its limit is dimmed."""
     b = p.block
     minus, plus = p.regions
-    draw_text(b.label, PAD, p.y, minus.x - PAD - 4, p.h, font(12), NSColor.labelColor())
+    draw_text(b.label, PAD, p.y, minus.x - PAD - 4, p.h, font(TEXT), label_color())
     for button, r in zip(b.buttons, p.regions):
-        down = view.pressed == r
-        fill_round(r.x, r.y, r.w, r.h, 6, soft(0.14 if down and button.enabled else 0.07))
-        glyph = tinted(button.symbol, "labelColor" if button.enabled else "tertiaryLabelColor", 11)
+        fill_round(r.x, r.y, r.w, r.h, 7, shade_for(view.state_of(r), 0.08 if button.enabled else 0.03))
+        glyph = tinted(button.symbol, "labelColor" if button.enabled else "secondaryLabelColor", 12)
         if glyph is not None:
-            draw_symbol(glyph, r.x + r.w / 2, r.y + r.h / 2, 11)
-    draw_text(b.value, minus.x + minus.w + 2, p.y, plus.x - minus.x - minus.w - 4, p.h, font(12, AppKit.NSFontWeightMedium, digits=True),
-              NSColor.labelColor(), NSTextAlignmentCenter)
+            draw_symbol(glyph, r.x + r.w / 2, r.y + r.h / 2, 12)
+    draw_text(b.value, minus.x + minus.w + 2, p.y, plus.x - minus.x - minus.w - 4, p.h,
+              font(TEXT, AppKit.NSFontWeightMedium, digits=True), label_color(), NSTextAlignmentCenter)
 
 
 def paint_tabs(view, p):
-    """Words across the page: the open one is tinted like the open hotbar slot and the chosen chip, the others are bare."""
-    accent = NSColor.controlAccentColor()
+    """The small tabs inside Settings and More: the open one is filled and heavier."""
+    fill_round(0, p.y + 4, pg.PAGE_W, pg.TAB_H, 8, soft(0.04))
     for button, r in zip(p.block.buttons, p.regions):
-        on, down = button.primary, view.pressed == r
-        if on:
-            fill_round(r.x, r.y, r.w, r.h, 7, accent.colorWithAlphaComponent_(0.16))
-        elif down:
-            fill_round(r.x, r.y, r.w, r.h, 7, soft(0.10))
-        draw_text(button.label, r.x, r.y, r.w, r.h, font(11, AppKit.NSFontWeightMedium),
-                  accent if on else NSColor.secondaryLabelColor(), NSTextAlignmentCenter)
+        on, state = button.primary, view.state_of(r)
+        if on or state:
+            fill_round(r.x, r.y, r.w, r.h, 8, soft(0.15) if on else shade_for(state))
+        draw_text(button.label, r.x, r.y, r.w, r.h, font(TEXT, AppKit.NSFontWeightSemibold if on else AppKit.NSFontWeightRegular),
+                  label_color() if on else quiet_color(), NSTextAlignmentCenter)
 
 
 def paint_player(view, p):
@@ -343,78 +406,168 @@ def paint_player(view, p):
             srgb(colors[letter]).setFill()
             NSBezierPath.fillRect_(NSMakeRect(x0 + i * px, y0 + j * px, px + 0.3, px + 0.3))
     stroke_round(x0, y0, side, side, 2, soft(0.18))
-    draw_text(b.label, PAD + side + 10, p.y, pg.PAGE_W - 2 * PAD - side - 46, p.h, font(13), NSColor.labelColor())
+    draw_text(b.label, PAD + side + 10, p.y, pg.PAGE_W - 2 * PAD - side - 50, p.h, font(NAME), label_color())
     if b.tag:
-        gold = srgb(menuicon.OP_GOLD)
-        fill_round(pg.PAGE_W - PAD - 26, p.y + (p.h - 14) / 2, 26, 14, 3, srgb(menuicon.OP_GOLD, 0.18))
-        draw_text(b.tag, pg.PAGE_W - PAD - 26, p.y + (p.h - 14) / 2, 26, 14, font(9, AppKit.NSFontWeightSemibold), gold,
+        fill_round(pg.PAGE_W - PAD - 32, p.y + (p.h - 18) / 2, 32, 18, 4, srgb(menuicon.OP_GOLD, 0.35))
+        draw_text(b.tag, pg.PAGE_W - PAD - 32, p.y + (p.h - 18) / 2, 32, 18, font(TEXT, AppKit.NSFontWeightSemibold), label_color(),
                   NSTextAlignmentCenter)
 
 
 def paint_event(view, p):
     b = p.block
-    draw_text(b.label, PAD, p.y, 40, p.h, font(11, digits=True), NSColor.tertiaryLabelColor())
+    draw_text(b.label, PAD, p.y, 44, p.h, font(TEXT, digits=True), quiet_color())
     if b.level:
-        fill_round(56, p.y + p.h / 2 - 3, 6, 6, 3, level_color(b.level))
-    draw_text(b.value, 68, p.y, pg.PAGE_W - 68 - PAD, p.h, font(12), NSColor.labelColor())
+        fill_round(PAD + 48, p.y + p.h / 2 - 3.5, 7, 7, 3.5, level_color(b.level))
+    draw_text(b.value, PAD + 62, p.y, pg.PAGE_W - 2 * PAD - 62, p.h, font(TEXT), label_color())
 
 
 def paint_more(view, p):
-    draw_text(p.block.label, PAD, p.y, pg.PAGE_W - 2 * PAD, p.h, font(11), NSColor.tertiaryLabelColor())
+    b = p.block
+    draw_text(b.label, PAD, p.y, pg.PAGE_W - 2 * PAD - 20, p.h, font(TEXT), quiet_color())
+    if b.action:
+        draw_chevron("chevron.up" if b.action == "scroll" and b.arg.startswith("-") else "chevron.down",
+                     pg.PAGE_W - PAD - 7, p.y + p.h / 2)
 
 
 def paint_toggle(view, p):
     b = p.block
     on = b.value == "on"
-    draw_text(b.label, PAD, p.y, pg.PAGE_W - 2 * PAD - 44, p.h, font(12), NSColor.labelColor())
-    x, y = pg.PAGE_W - PAD - 34, p.y + (p.h - 20) / 2
-    fill_round(x, y, 34, 20, 10, NSColor.controlAccentColor() if on else soft(0.22))
-    fill_round(x + (16 if on else 2), y + 2, 16, 16, 8, NSColor.whiteColor())
+    draw_text(b.label, PAD, p.y, pg.PAGE_W - 2 * PAD - 46, p.h, font(TEXT), label_color())
+    x, y = pg.PAGE_W - PAD - 36, p.y + (p.h - 20) / 2
+    fill_round(x, y, 36, 20, 10, NSColor.controlAccentColor() if on else soft(0.25))
+    fill_round(x + (18 if on else 2), y + 2, 16, 16, 8, NSColor.whiteColor())
 
 
 def paint_hint(view, p):
-    draw_text(p.block.label, PAD, p.y + 6, pg.PAGE_W - 2 * PAD, p.h - 6, font(11), NSColor.tertiaryLabelColor(), wrap=True)
+    draw_text(p.block.label, PAD, p.y + 4, pg.PAGE_W - 2 * PAD, p.h - 4, font(TEXT), quiet_color(), wrap=True)
 
 
 def paint_note(view, p):
     b = p.block
-    draw_text(b.label, 0, p.y + 28, pg.PAGE_W, 22, font(14, AppKit.NSFontWeightSemibold), NSColor.secondaryLabelColor(),
-              NSTextAlignmentCenter)
+    draw_text(b.label, 0, p.y + 24, pg.PAGE_W, 22, font(NAME, AppKit.NSFontWeightSemibold), label_color(), NSTextAlignmentCenter)
     if b.value:
-        draw_text(b.value, 20, p.y + 52, pg.PAGE_W - 40, 34, font(11), NSColor.tertiaryLabelColor(), NSTextAlignmentCenter, wrap=True)
+        draw_text(b.value, 20, p.y + 50, pg.PAGE_W - 40, 40, font(TEXT), quiet_color(), NSTextAlignmentCenter, wrap=True)
 
 
 def paint_cat(view, p):
     """The ASCII cat, in a monospaced font, centred as one block (centring each line would bend the art)."""
-    astr = attributed(p.block.label, font(11, mono=True), NSColor.tertiaryLabelColor())
+    astr = attributed(p.block.label, font(TEXT, mono=True), quiet_color())
     size = astr.size()
     astr.drawInRect_(NSMakeRect((pg.PAGE_W - size.width) / 2, p.y + (p.h - size.height) / 2, size.width + 8, size.height + 2))
 
 
+def paint_message(view, p):
+    """How the last button went: a tick, or a red mark and the reason."""
+    b = p.block
+    good = b.level == "good"
+    color = NSColor.systemGreenColor() if good else NSColor.systemRedColor()
+    fill_round(0, p.y + 2, pg.PAGE_W, p.h - 4, 8, color.colorWithAlphaComponent_(0.14))
+    glyph = tinted("checkmark.circle.fill" if good else "xmark.octagon.fill",
+                   "whiteColor|systemGreenColor" if good else "whiteColor|systemRedColor", 14)
+    if glyph is not None:
+        draw_symbol(glyph, PAD + 7, p.y + 16, 15)
+    lines = pg.message_lines(b.label)
+    top = p.y + (p.h - 18 * len(lines)) / 2
+    for i, line in enumerate(lines):
+        draw_text(line, PAD + 22, top + 18 * i, pg.PAGE_W - 2 * PAD - 22, 18, font(TEXT), label_color())
+
+
+def paint_world(view, p):
+    """A world in the list: its state, name and what it is doing, and its Start or Stop."""
+    b = p.block
+    button, row = p.regions
+    if b.tag == "current":
+        fill_round(3, p.y + 9, 3, p.h - 18, 1.5, NSColor.controlAccentColor())
+    draw_status(PAD + 6, p.y + p.h / 2, 5.5, b.level)
+    left = PAD + 20
+    draw_text(b.label, left, p.y + 4, button.x - left - 8, 19,
+              font(NAME, AppKit.NSFontWeightSemibold if b.tag == "current" else AppKit.NSFontWeightRegular), label_color())
+    draw_text(b.value, left, p.y + 23, button.x - left - 8, 18, font(TEXT), quiet_color())
+    bt = b.buttons[0]
+    draw_button(button, bt.label, bt.symbol, view.state_of(button), bt.primary, bt.enabled)
+
+
 def paint_buttons(view, p):
     for button, r in zip(p.block.buttons, p.regions):
-        draw_button(r, button.label, button.symbol, view.pressed == r, button.primary, button.enabled)
+        draw_button(r, button.label, button.symbol, view.state_of(r), button.primary, button.enabled)
 
 
-PAINT = {"section": paint_section, "hero": paint_hero, "kv": paint_kv, "bar": paint_bar, "spark": paint_spark,
-         "stepper": paint_stepper, "player": paint_player, "event": paint_event, "more": paint_more, "toggle": paint_toggle,
-         "tabs": paint_tabs, "hint": paint_hint, "note": paint_note, "cat": paint_cat, "buttons": paint_buttons}
+PAINT = {"section": paint_section, "banner": paint_banner, "hero": paint_hero, "kv": paint_kv, "bar": paint_bar,
+         "spark": paint_spark, "stepper": paint_stepper, "player": paint_player, "event": paint_event, "more": paint_more,
+         "toggle": paint_toggle, "tabs": paint_tabs, "hint": paint_hint, "note": paint_note, "cat": paint_cat,
+         "message": paint_message, "world": paint_world, "buttons": paint_buttons}
+ROW_KINDS = ("kv", "toggle", "more", "banner", "message", "world")      # their whole row lights up; buttons paint their own
+
+
+# ---------- VoiceOver ----------
+class McElement(NSAccessibilityElement):
+    """One thing VoiceOver can land on: a region (which it can press) or a line of text."""
+    mc_view = None
+    mc_region = None
+    mc_rect = (0, 0, 0, 0)
+
+    def accessibilityPerformPress(self):
+        with guard("voiceover"):
+            view, region = self.mc_view, self.mc_region
+            if region is not None and region.action and view.owner is not None:
+                view.owner.clicked(region)
+                return True
+        return False
+
+    def accessibilityFrame(self):
+        with guard("voiceover"):
+            view = self.mc_view
+            return view.window().convertRectToScreen_(view.convertRect_toView_(NSMakeRect(*self.mc_rect), None))
+        return NSZeroRect
+
+
+def role_of(region):
+    if region is None:
+        return AppKit.NSAccessibilityStaticTextRole
+    return {"check": AppKit.NSAccessibilityCheckBoxRole, "tab": AppKit.NSAccessibilityRadioButtonRole}.get(
+        region.role, AppKit.NSAccessibilityButtonRole)
 
 
 # ---------- views ----------
-class McFlipped(NSView):
-    """A plain container whose y axis points down, like the layout in menupages."""
+class McRoot(NSView):
+    """The popover's whole content: it takes the keyboard, and in preview pictures paints a plain background."""
+    owner = None
+    backdrop = False
 
     def isFlipped(self):
         return True
+
+    def acceptsFirstResponder(self):
+        return True
+
+    def drawRect_(self, rect):
+        with guard("draw"):
+            if self.backdrop:
+                NSColor.windowBackgroundColor().setFill()
+                NSBezierPath.fillRect_(NSMakeRect(0, 0, pg.POP_W, pg.POP_H))
+
+    def keyDown_(self, event):
+        with guard("key"):
+            if self.owner is not None:
+                self.owner.key(event.keyCode(), bool(event.modifierFlags() & AppKit.NSEventModifierFlagShift))
+
+    def cancelOperation_(self, sender):
+        with guard("escape"):
+            if self.owner is not None:
+                self.owner.key(53)
 
 
 class McClickable(NSView):
     """A view whose clickable regions come from menupages. Clicks are resolved with pg.hit_regions(), so the rule is tested
     without a screen. A region with no action (a disabled button) still swallows the click."""
     pressed = None
+    hover = None
     owner = None
     flash = None                 # the text just copied (its row says "Copied" for a moment)
+    name = ""                    # which of the three bands this is (the keyboard's focus is per band)
+    spoken_as = ""
+    elements = ()
+    element_key = None
 
     def isFlipped(self):
         return True
@@ -427,14 +580,33 @@ class McClickable(NSView):
         return ()
 
     @objc.python_method
+    def texts(self):
+        """[(rect, words)] for what VoiceOver reads that is not a region."""
+        return []
+
+    @objc.python_method
+    def state_of(self, r):
+        if not r.action:
+            return None
+        return "down" if self.pressed == r else "hover" if self.hover == r else None
+
+    @objc.python_method
     def region_at(self, event):
         point = self.convertPoint_fromView_(event.locationInWindow(), None)
         return pg.hit_regions(self.regions(), point.x, point.y)
+
+    @objc.python_method
+    def point_at(self, region):
+        if region != self.hover:
+            self.hover = region
+            self.setNeedsDisplay_(True)
 
     def mouseDown_(self, event):
         with guard("click"):
             region = self.region_at(event)
             self.pressed = region if region and region.action else None
+            if self.owner is not None:
+                self.owner.drop_focus()                               # the mouse has taken over: no keyboard ring
             self.setNeedsDisplay_(True)
 
     def mouseUp_(self, event):
@@ -445,95 +617,168 @@ class McClickable(NSView):
             if region and region.action and region == was and self.owner is not None:
                 self.owner.clicked(region)
 
+    def mouseMoved_(self, event):
+        with guard("hover"):
+            self.point_at(self.region_at(event))
+
+    def mouseEntered_(self, event):
+        with guard("hover"):
+            self.point_at(self.region_at(event))
+
+    def mouseExited_(self, event):
+        with guard("hover"):
+            self.point_at(None)
+
     def resetCursorRects(self):
         with guard("cursor"):
             for r in self.regions():
                 if r.action:
                     self.addCursorRect_cursor_(NSMakeRect(r.x, r.y, r.w, r.h), NSCursor.pointingHandCursor())
 
+    def view_stringForToolTip_point_userData_(self, view, tag, point, data):
+        with guard("tip"):
+            region = pg.hit_regions(self.regions(), point.x, point.y)
+            return region.tip if region else ""
+        return ""
+
+    @objc.python_method
+    def draw_highlights(self, placed):
+        for p in placed:
+            if p.block.kind in ROW_KINDS:
+                for r in p.regions:
+                    if p.block.kind == "world" and r.action != "world":
+                        continue                                      # its button paints itself
+                    state = self.state_of(r)
+                    if state:
+                        fill_round(r.x, r.y, r.w, r.h, 8, shade_for(state))
+
+    @objc.python_method
+    def draw_focus(self):
+        r = self.owner.focused_in(self.name) if self.owner is not None else None
+        if r is not None:
+            stroke_round(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 8, NSColor.keyboardFocusIndicatorColor(), 2.5)
+
     @objc.python_method
     def refresh(self):
         self.setNeedsDisplay_(True)
         if self.window() is not None:
             self.window().invalidateCursorRectsForView_(self)
+        self.removeAllToolTips()
+        for r in self.regions():
+            if r.tip:
+                self.addToolTipRect_owner_userData_(NSMakeRect(r.x, r.y, r.w, r.h), self, None)
+        with guard("voiceover"):
+            self.describe()
+
+    @objc.python_method
+    def describe(self):
+        """Give VoiceOver an element per region and per line of text. Rebuilt only when something changed, so its cursor stays put."""
+        items = [(r, (r.x, r.y, r.w, r.h), r.spoken or r.tip, r.on) for r in self.regions()]
+        items += [(None, rect, words, False) for rect, words in self.texts()]
+        items.sort(key=lambda item: (item[1][1], item[1][0]))
+        key = tuple((rect, words, on, r is not None and r.action, r and r.arg) for r, rect, words, on in items)
+        if key == self.element_key:
+            return
+        self.element_key, built = key, []
+        for region, rect, words, on in items:
+            element = McElement.alloc().init()
+            element.mc_view, element.mc_region, element.mc_rect = self, region, rect
+            element.setAccessibilityRole_(role_of(region))
+            element.setAccessibilityLabel_(words)
+            element.setAccessibilityParent_(self)
+            if region is not None:
+                element.setAccessibilityEnabled_(bool(region.action))
+                if region.role != "button":
+                    element.setAccessibilityValue_(1 if on else 0)
+            built.append(element)
+        self.elements = tuple(built)
+        self.setAccessibilityElement_(True)
+        self.setAccessibilityRole_(AppKit.NSAccessibilityGroupRole)
+        self.setAccessibilityLabel_(self.spoken_as)
+        self.setAccessibilityChildren_(list(built))
 
 
 class McHeader(McClickable):
-    """The grass block with a one-line headline, the server chips (two or more servers), the hotbar of page slots, and the page's
-    title. Quiet on purpose: only what is lit (the open page, the chosen server) is tinted; the rest is bare icons and words."""
-    headline = ""
-    lv = "off"
+    """The world picker and, under it, the four tabs."""
+    name, spoken_as = "header", "World and tabs"
+    world, word, lv = "No worlds yet", "", "off"
     page = "overview"
-    chips = ()                   # menupages.Chip: one per server, the selected one lit (empty with a single server)
-    status = None                # (word, level) of the selected server, on the right of the title row (with several servers only)
-    geo = pg.FRAME               # where the bands sit (not "frame": that is an NSView method)
+    list_open = False
+    listed = ()                  # the header's regions, as laid out by menupages
 
     @objc.python_method
     def regions(self):
-        return (*pg.hotbar(self.geo), *(c.region for c in self.chips))
+        return self.listed
 
     def drawRect_(self, rect):
         with guard("draw"):
-            f, accent = self.geo, NSColor.controlAccentColor()
-            draw_image(cube_image(self.lv, True, float(pg.LOGO)), pg.PAGE_X, f.head_y + (pg.HEAD_H - pg.LOGO) / 2, pg.LOGO, pg.LOGO)
-            left = pg.PAGE_X + pg.LOGO + 10
-            draw_text(self.headline, left, f.head_y, pg.POP_W - pg.PAGE_X - left, pg.HEAD_H, font(13, AppKit.NSFontWeightMedium),
-                      level_color(self.lv) if self.lv in ("warn", "bad") else NSColor.labelColor())
-            for chip in self.chips:                                  # one per server: a dot for its state, its name
-                r = chip.region
-                if chip.on:
-                    fill_round(r.x, r.y, r.w, r.h, 7, accent.colorWithAlphaComponent_(0.16))
-                elif self.pressed == r or not chip.level:           # the "+N" chip has no dot: a faint pill says it can be pressed
-                    fill_round(r.x, r.y, r.w, r.h, 7, soft(0.10 if self.pressed == r else 0.06))
-                if chip.level:
-                    fill_round(r.x + 9, r.y + r.h / 2 - 3.5, 7, 7, 3.5, level_color(chip.level))
-                dotted = bool(chip.level)
-                draw_text(chip.label, r.x + (22 if dotted else 0), r.y, r.w - (30 if dotted else 0), r.h,
-                          font(12, AppKit.NSFontWeightMedium), accent if chip.on else NSColor.secondaryLabelColor(),
-                          NSTextAlignmentLeft if dotted else NSTextAlignmentCenter)
-            for r in pg.hotbar(f):                                   # the hotbar: the open page's slot is lit, the others are bare icons
-                on = r.arg == self.page
-                if on:
-                    fill_round(r.x, r.y, r.w, r.h, 7, accent.colorWithAlphaComponent_(0.16))
-                elif self.pressed == r:
-                    fill_round(r.x, r.y, r.w, r.h, 7, soft(0.10))
-                glyph = tinted(pg.PAGE_SYMBOLS[r.arg], "controlAccentColor" if on else "secondaryLabelColor", 15)
-                if glyph is not None:
-                    draw_symbol(glyph, r.x + r.w / 2, r.y + r.h / 2, 16)
-            draw_text(pg.PAGE_TITLES[self.page], pg.PAGE_X + PAD, f.label_y, 160, pg.LABEL_H, font(12, AppKit.NSFontWeightSemibold),
-                      NSColor.secondaryLabelColor())
-            if self.status:
-                word, level = self.status
-                fnt = font(11, AppKit.NSFontWeightMedium)
-                right = pg.POP_W - pg.PAGE_X - PAD
-                width = min(text_width(word, fnt), 130)
-                draw_text(word, right - width, f.label_y, width + 2, pg.LABEL_H, fnt, NSColor.secondaryLabelColor(), NSTextAlignmentRight)
-                fill_round(right - width - 12, f.label_y + (pg.LABEL_H - 7) / 2, 7, 7, 3.5, level_color(level))
+            for r in self.listed:
+                if r.action == "worlds":
+                    self.draw_picker(r)
+                else:
+                    state = self.state_of(r)
+                    if r.on or state:
+                        fill_round(r.x, r.y, r.w, r.h, 8, soft(0.15) if r.on else shade_for(state))
+                    draw_text(pg.TAB_TITLES[r.arg], r.x, r.y, r.w, r.h,
+                              font(TEXT, AppKit.NSFontWeightSemibold if r.on else AppKit.NSFontWeightRegular),
+                              label_color() if r.on else quiet_color(), NSTextAlignmentCenter)
+            self.draw_focus()
+
+    @objc.python_method
+    def draw_picker(self, r):
+        fill_round(r.x, r.y, r.w, r.h, 10, shade_for(self.state_of(r)))
+        stroke_round(r.x, r.y, r.w, r.h, 10, soft(0.14))
+        draw_status(r.x + 18, r.y + r.h / 2, 6.5, self.lv)
+        fnt = font(TEXT)
+        width = min(text_width(self.word, fnt), 150) if self.word else 0
+        right = r.x + r.w - 32
+        draw_text(self.word, right - width, r.y, width + 2, r.h, fnt, quiet_color(), NSTextAlignmentRight)
+        draw_text(self.world, r.x + 34, r.y, right - width - 10 - (r.x + 34), r.h, font(NAME, AppKit.NSFontWeightSemibold),
+                  label_color())
+        draw_chevron("chevron.up" if self.list_open else "chevron.down", r.x + r.w - 16, r.y + r.h / 2, 12)
 
 
 class McPage(McClickable):
-    """One page of blocks, in cards."""
+    """One page of blocks, in cards (a tab's page, or the list of worlds)."""
+    name, spoken_as = "page", "Page"
     placed = ()
 
     @objc.python_method
     def regions(self):
         return [r for p in self.placed for r in p.regions]
 
+    @objc.python_method
+    def texts(self):
+        return [((0, p.y, pg.PAGE_W, p.h), pg.spoken(p.block)) for p in self.placed
+                if (not p.regions or p.block.kind == "world") and pg.spoken(p.block) and p.block.kind != "world"]
+
     def drawRect_(self, rect):
         with guard("draw"):
             for y, h, lines in pg.cards(self.placed):
                 fill_round(0, y, pg.PAGE_W, h, 8, soft(0.055))
-                stroke_round(0, y, pg.PAGE_W, h, 8, soft(0.09))
+                stroke_round(0, y, pg.PAGE_W, h, 8, soft(0.10))
                 for line in lines:
-                    soft(0.07).setFill()
+                    soft(0.08).setFill()
                     NSBezierPath.fillRect_(NSMakeRect(PAD, line, pg.PAGE_W - 2 * PAD, 1))
+        with guard("draw"):
+            self.draw_highlights(self.placed)
         for p in self.placed:                                      # one block that cannot be painted must not blank the others
             with guard("draw"):
                 PAINT[p.block.kind](self, p)
+        with guard("draw"):
+            self.draw_focus()
+
+    def scrollWheel_(self, event):
+        with guard("scroll"):
+            if self.owner is not None and self.owner.list_open:
+                delta = event.scrollingDeltaY()
+                if delta:
+                    self.owner.scroll(-1 if delta > 0 else 1)
 
     @objc.python_method
     def show(self, placed):
         self.placed = placed
+        self.hover = None if self.hover not in self.regions() else self.hover
         self.refresh()
 
     @objc.python_method
@@ -550,27 +795,34 @@ class McPage(McClickable):
 
 
 class McFooter(McClickable):
-    """A hairline and two quiet text actions: Open Dashboard on the left, Quit on the right (their words level with the cards' text)."""
+    """A hairline and the text actions: Open Dashboard, Open mc serv while its page answers, and Quit."""
+    name, spoken_as = "footer", "Actions"
     server = ""
+    portal = ""
 
     @objc.python_method
     def regions(self):
-        return pg.footer(self.server)
+        return pg.footer(self.server, self.portal)
 
     def drawRect_(self, rect):
         with guard("draw"):
-            soft(0.09).setFill()
+            soft(0.10).setFill()
             NSBezierPath.fillRect_(NSMakeRect(pg.PAGE_X, 0, pg.PAGE_W, 1))
-            for label, r, align in zip(pg.FOOTER_LABELS, self.regions(), (NSTextAlignmentLeft, NSTextAlignmentRight)):
-                if self.pressed == r:
-                    fill_round(r.x, r.y + 3, r.w, r.h - 6, 7, soft(0.10))
-                draw_text(label, r.x + PAD, r.y + 1, r.w - 2 * PAD, r.h - 2, font(12), NSColor.secondaryLabelColor(), align)
+            align = {"dashboard": NSTextAlignmentLeft, "portal": NSTextAlignmentCenter, "quit": NSTextAlignmentRight}
+            for r in self.regions():
+                state = self.state_of(r)
+                if state:
+                    fill_round(r.x, r.y + 3, r.w, r.h - 4, 7, shade_for(state))
+                draw_text(pg.FOOTER_LABELS[r.action], r.x + PAD, r.y + 1, r.w - 2 * PAD, r.h - 1, font(TEXT),
+                          label_color() if state else quiet_color(), align[r.action])
+            self.draw_focus()
 
 
 # ---------- the controller ----------
 class Poller(threading.Thread):
-    """Asks the Collector for a snapshot every few seconds (faster while the popover is open) and hands it to the main thread.
-    Also decides when the icon leaves (no server left) and when the code changed under it (restart itself).
+    """Asks the Collector for a snapshot every few seconds (faster while the popover is open, every second while something is
+    starting or stopping) and hands it to the main thread. Also decides when the icon leaves (nothing left, and it was told not to
+    stay) and when the code changed under it (restart itself).
 
     Nothing in a pass may end this thread: a frozen icon that neither updates nor leaves is worse than a noisy log. Whatever goes
     wrong is logged once (problem()) and the next pass tries again."""
@@ -582,6 +834,7 @@ class Poller(threading.Thread):
         self.owner, self.collector, self.stay = owner, collector, stay
         self.nudge = threading.Event()
         self.open = False
+        self.hurry = False                                        # something is starting or stopping
         self.done = False
         self.started = self.last_alive = time.monotonic()
         self.stamp = agent.code_stamp()
@@ -596,10 +849,19 @@ class Poller(threading.Thread):
         self.done = True
         self.nudge.set()
 
+    def interval(self):
+        if not self.open:
+            return menubar.POLL_CLOSED
+        return menubar.POLL_BUSY if self.hurry else menubar.POLL_OPEN
+
     def new_code_ready(self, now):
         """True once, when mcctl changed on disk, has stayed the same for SETTLE seconds (a burst of saves restarts the icon once, not
         once per file), AND the new code imports (a second Python checks, on this side thread). A change that does not import yet
-        (half saved) is left alone and looked at again in RECHECK seconds; the stamp stays old until it is fine."""
+        (half saved) is left alone and looked at again in RECHECK seconds; the stamp stays old until it is fine.
+        Never while the development hold is on (`mc agent hold on`): the icon keeps running what it has, like the agent."""
+        if agent.hold_since() is not None:
+            self.seen = None                                      # after the hold the quiet period starts again
+            return False
         stamp = agent.code_stamp()
         if stamp == self.stamp:
             self.seen = None
@@ -630,10 +892,12 @@ class Poller(threading.Thread):
         if snap is not None:
             try:
                 living = menubar.alive(snap)
-                if living:
+                stays = self.stay or snap.prefs.get("menubar_stay", True)
+                if living or stays or self.open:                  # switching "stay" off starts the countdown, not ends it
                     self.last_alive = now
                 AppHelper.callAfter(self.owner.deliver, snap)
-                if not self.stay and not living and now >= menubar.quit_at(self.last_alive, self.started):
+                if (not stays and not living and now >= menubar.quit_at(self.last_alive, self.started)
+                        and agent.hold_since() is None):          # held: a later start would bring the new code
                     AppHelper.callAfter(self.owner.quit)
                     return False
             except Exception as e:                                # noqa: BLE001
@@ -650,24 +914,32 @@ class Poller(threading.Thread):
         while not self.done:
             if not self.step():
                 return
-            self.nudge.wait(menubar.POLL_OPEN if self.open else menubar.POLL_CLOSED)
+            self.nudge.wait(self.interval())
             self.nudge.clear()
 
 
 class McController(NSObject):
     snap = pg.Snapshot()
     page = "overview"
-    sub = "play"                 # which part of the Server settings page is open
-    server = None
-    luck = None                  # rolled each time the popover opens: whether a cat shows up in an empty corner
+    sub = "play"                 # which part of the Settings tab is open
+    more = "world"               # ... and of the More tab
+    server = None                # the world the pages are about
+    list_open = False            # the list of worlds is showing instead of a page
+    top = 0                      # the first world shown in that list
+    start = 0                    # the first player shown on the Players tab
+    pending = None               # {world: pg.Pending}: what was asked for and how it went
+    tokens = 0
+    focus = None                 # (band, x, y) of the region the keyboard is on
+    luck = None                  # rolled each time the popover opens: whether a cat shows up on an empty page
     monitor = None               # the global mouse monitor that closes the popover on a click anywhere else
     closed_at = 0.0
     fallback = False             # the icon was never drawn: show the letters MC so there is something to find
-    geo = pg.FRAME               # the popover's bands for one server or several, chosen each time it opens
+    restarted = False            # this icon exec'd itself into new code: check that it can still be seen
+    poller = None
 
     @objc.python_method
-    def setup(self, lock, stay):
-        self.lock, self.stay = lock, stay
+    def setup(self, lock, stay, restarted=False):
+        self.lock, self.stay, self.restarted = lock, stay, restarted
         self.last_icon = None
         NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(      # switching to another app closes it too
             self, "appResigned:", AppKit.NSApplicationDidResignActiveNotification, None)
@@ -711,6 +983,14 @@ class McController(NSObject):
             return ""
 
     @objc.python_method
+    def behind_notch(self):
+        try:
+            window = self.item.button().window()
+            return "behind_notch=yes" in self.notch_note(window, window.frame())
+        except Exception:                                          # noqa: BLE001 - no window to ask: nothing to act on
+            return False
+
+    @objc.python_method
     def check_visible(self):
         """A second look at where the icon is. If AppKit never drew it, put the letters MC in the bar: something to find, and the
         log line says which it is (drawn=0: never displayed, hidden or clipped; draw_errors>0: the drawing code failed)."""
@@ -722,17 +1002,38 @@ class McController(NSObject):
                 button.setTitle_("MC")
                 button.setImagePosition_(AppKit.NSImageLeft)
                 print("menubar: the icon was never drawn; showing the letters MC instead", flush=True)
+            if self.restarted and self.behind_notch():
+                AppHelper.callLater(4.0, self.check_behind_notch)      # the menu bar may still be laying out: look once more
+
+    @objc.python_method
+    def check_behind_notch(self):
+        """Still behind the notch after restarting into new code: a brand new process gets a proper place. Once only."""
+        with guard("notch check"):
+            if not self.behind_notch():
+                return
+            print("menubar: behind the notch after restarting itself; starting fresh once", flush=True)
+            lock = menubar.start_fresh(self.lock, self.stay)
+            if lock is None:
+                self.poller.halt()
+                NSApplication.sharedApplication().terminate_(None)     # no goodbye: the new icon owns the state file
+            else:
+                self.lock = lock
 
     # ----- building -----
     @objc.python_method
     def build_popover(self):
-        f = self.geo = pg.FRAME
-        root = self.root = McFlipped.alloc().initWithFrame_(NSMakeRect(0, 0, pg.POP_W, f.height))
-        self.header = McHeader.alloc().initWithFrame_(NSMakeRect(0, 0, pg.POP_W, f.page_y))
-        self.pageview = McPage.alloc().initWithFrame_(NSMakeRect(pg.PAGE_X, f.page_y, pg.PAGE_W, pg.PAGE_H))
-        self.footer = McFooter.alloc().initWithFrame_(NSMakeRect(0, f.foot_y, pg.POP_W, pg.FOOT_H))
+        self.pending = {}
+        root = self.root = McRoot.alloc().initWithFrame_(NSMakeRect(0, 0, pg.POP_W, pg.POP_H))
+        root.owner = self
+        self.header = McHeader.alloc().initWithFrame_(NSMakeRect(0, 0, pg.POP_W, pg.PAGE_Y))
+        self.pageview = McPage.alloc().initWithFrame_(NSMakeRect(pg.PAGE_X, pg.PAGE_Y, pg.PAGE_W, pg.PAGE_H))
+        self.footer = McFooter.alloc().initWithFrame_(NSMakeRect(0, pg.FOOT_Y, pg.POP_W, pg.FOOT_H))
+        self.page_covers_tabs = False
+        follow = (AppKit.NSTrackingMouseMoved | AppKit.NSTrackingMouseEnteredAndExited | AppKit.NSTrackingActiveAlways
+                  | AppKit.NSTrackingInVisibleRect)                     # hover works while another app is in front, too
         for view in (self.header, self.pageview, self.footer):
             view.owner = self
+            view.addTrackingArea_(NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(NSZeroRect, follow, view, None))
             root.addSubview_(view)
 
         controller = NSViewController.alloc().init()
@@ -740,21 +1041,8 @@ class McController(NSObject):
         self.popover = NSPopover.alloc().init()
         self.popover.setBehavior_(AppKit.NSPopoverBehaviorTransient)        # a click anywhere else closes it
         self.popover.setContentViewController_(controller)
-        self.popover.setContentSize_((pg.POP_W, f.height))
+        self.popover.setContentSize_((pg.POP_W, pg.POP_H))
         self.popover.setDelegate_(self)
-
-    @objc.python_method
-    def set_geo(self, f):
-        """Lay the popover out for one server (no chip row) or several. Only ever while it is closed: a popover that changes size
-        under the pointer is unsettling, and the chip row is rarely needed or dropped while one is looking."""
-        if f == self.geo:
-            return
-        self.geo = self.header.geo = f
-        self.root.setFrameSize_((pg.POP_W, f.height))
-        self.header.setFrame_(NSMakeRect(0, 0, pg.POP_W, f.page_y))
-        self.pageview.setFrame_(NSMakeRect(pg.PAGE_X, f.page_y, pg.PAGE_W, pg.PAGE_H))
-        self.footer.setFrame_(NSMakeRect(0, f.foot_y, pg.POP_W, pg.FOOT_H))
-        self.popover.setContentSize_((pg.POP_W, f.height))
 
     @objc.python_method
     def build_menu(self):
@@ -767,7 +1055,10 @@ class McController(NSObject):
             menu.addItem_(item)
             return item
         add("Open Dashboard in Terminal", "menuDashboard:")
+        self.portal_item = add("Open mc serv", "menuPortal:")
+        menu.addItem_(NSMenuItem.separatorItem())
         self.count_item = add("Show Player Count in Menu Bar", "menuCount:")
+        self.stay_item = add("Keep Icon When Nothing Runs", "menuStay:")
         menu.addItem_(NSMenuItem.separatorItem())
         add("Quit Menu Bar Icon", "menuQuit:", "q")
         self.menu = menu
@@ -780,19 +1071,33 @@ class McController(NSObject):
             self.render()
 
     @objc.python_method
+    def settle(self):
+        """Look at what was asked for against what the worlds are doing now."""
+        now = time.monotonic()
+        for world, p in list((self.pending or {}).items()):
+            after = pg.settle(p, self.snap.row(world), now)
+            if after is None:
+                del self.pending[world]
+            else:
+                self.pending[world] = after
+        if self.poller is not None:
+            self.poller.hurry = pg.in_motion(self.snap, self.pending)
+
+    @objc.python_method
     def render(self):
         snap = self.snap
+        self.settle()
         if self.fallback and DRAW["ok"]:                           # it was only slow to appear: the real icon is there now
             self.fallback, self.last_icon = False, None
         count = pg.bar_title(snap, snap.prefs.get("menubar_count", True))
-        lv = pg.level(snap)
+        lv = pg.level(snap, self.pending)
         if (lv, count) != self.last_icon:
             self.last_icon = (lv, count)
             button = self.item.button()
             button.setImage_(cube_image(lv))
             if count:
                 button.setAttributedTitle_(NSAttributedString.alloc().initWithString_attributes_(
-                    " " + count, {AppKit.NSFontAttributeName: font(12, AppKit.NSFontWeightMedium, digits=True)}))
+                    " " + count, {AppKit.NSFontAttributeName: font(TEXT, AppKit.NSFontWeightMedium, digits=True)}))
                 button.setImagePosition_(AppKit.NSImageLeft)
             elif self.fallback:
                 button.setTitle_("MC")
@@ -800,8 +1105,8 @@ class McController(NSObject):
             else:
                 button.setTitle_("")
                 button.setImagePosition_(AppKit.NSImageOnly)
-            button.setToolTip_(pg.tooltip(snap))
-            button.setAccessibilityLabel_(pg.tooltip(snap))
+        self.item.button().setToolTip_(pg.tooltip(snap))
+        self.item.button().setAccessibilityLabel_(pg.tooltip(snap))
         if self.popover.isShown():
             self.render_popover()
 
@@ -810,25 +1115,37 @@ class McController(NSObject):
         snap = self.snap
         chosen = pg.pick(snap, self.server)
         self.server = chosen.name if chosen else None
-        self.header.headline, self.header.lv = pg.headline(snap)
-        self.header.page = self.page
-        several = self.geo.multi                                   # no chip row (and no status word: the headline says it) for one server
-        self.header.chips = pg.server_chips(snap.rows, self.server, self.geo) if several else ()
-        self.header.status = (pg.state_word(chosen), pg.row_level(chosen)) if chosen and several else None
-        self.header.refresh()
-        self.footer.server = self.server or ""
-        self.footer.refresh()
+        head = self.header
+        head.world, head.word, head.lv = pg.picker(snap, self.server, self.pending)
+        head.page, head.list_open = self.page, self.list_open
+        head.listed = pg.header_regions(snap, self.page, self.server, self.pending, self.list_open)
+        head.refresh()
+        if self.page_covers_tabs != self.list_open:                 # the list of worlds is taller: it covers the tabs too
+            self.page_covers_tabs = self.list_open
+            y, h = (pg.LIST_Y, pg.LIST_H) if self.list_open else (pg.PAGE_Y, pg.PAGE_H)
+            self.pageview.setFrame_(NSMakeRect(pg.PAGE_X, y, pg.PAGE_W, h))
         with guard("page"):                                        # a page that cannot be built leaves the last one: Quit still works
-            placed, _ = pg.layout(pg.build_page(self.page, snap, self.server, self.luck, self.sub))
+            if self.list_open:
+                self.top = pg.world_top(len(snap.rows), self.top)
+                blocks = pg.worlds_page(snap, self.server, self.pending, self.top, self.luck)
+                height = pg.LIST_H
+            else:
+                sub = self.sub if self.page == "settings" else self.more
+                blocks = pg.build_page(self.page, snap, self.server, self.luck, sub, self.pending, self.start)
+                height = pg.PAGE_H
+            placed, _ = pg.layout(blocks, height=height)
             self.pageview.show(placed)
+        self.footer.server = self.server or ""
+        self.footer.portal = snap.portal
+        self.footer.refresh()
 
     @objc.python_method
     def show_popover(self):
         _tinted.clear()                                            # symbols resolve their colours again for the current light/dark mode
         self.luck = random.random() if cat.wanted() else None      # `mc cat off` and MC_NO_CAT=1 keep the cats away here too
-        with guard("layout"):                                      # whatever goes wrong while preparing, the popover still opens
-            self.set_geo(pg.frame(len(self.snap.rows) > 1))
+        self.list_open, self.focus, self.start = False, None, 0
         with guard("render"):
+            self.settle()
             self.render_popover()
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
         button = self.item.button()
@@ -837,8 +1154,11 @@ class McController(NSObject):
         window = self.popover.contentViewController().view().window()
         if window is not None:
             window.makeKeyWindow()
+            window.makeFirstResponder_(self.root)                  # the arrow keys, Return and Esc
         self.poller.open = True
-        self.poller.wake()
+        if self.collector is not None:
+            self.collector.refresh_soon()
+        self.poller.wake()                                         # a fresh look the moment it opens
         if self.monitor is None:                                   # a click in any other app, on the desktop or on another menu bar item
             clicks = AppKit.NSEventMaskLeftMouseDown | AppKit.NSEventMaskRightMouseDown | AppKit.NSEventMaskOtherMouseDown
             self.monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(clicks, lambda event: self.close_popover())
@@ -851,6 +1171,8 @@ class McController(NSObject):
     @objc.python_method
     def show_context_menu(self):
         self.count_item.setState_(1 if self.snap.prefs.get("menubar_count", True) else 0)
+        self.stay_item.setState_(1 if self.snap.prefs.get("menubar_stay", True) else 0)
+        self.portal_item.setHidden_(not self.snap.portal)
         self.item.setMenu_(self.menu)                              # a status item shows its menu only while it has one
         self.item.button().performClick_(None)
         self.item.setMenu_(None)
@@ -875,6 +1197,8 @@ class McController(NSObject):
             self.item.button().highlight_(False)
             self.poller.open = False
             self.closed_at = time.monotonic()
+            for view in (self.header, self.pageview, self.footer):
+                view.hover = view.pressed = None
             if self.monitor is not None:
                 NSEvent.removeMonitor_(self.monitor)
                 self.monitor = None
@@ -887,62 +1211,199 @@ class McController(NSObject):
         with guard("menu"):
             menubar.run_async("dashboard", self.server or "")
 
+    def menuPortal_(self, sender):
+        with guard("menu"):
+            menubar.run_async("portal", self.snap.portal)
+
     def menuCount_(self, sender):
         with guard("menu"):
             self.flip("menubar_count")
+
+    def menuStay_(self, sender):
+        with guard("menu"):
+            self.flip("menubar_stay")
 
     def menuQuit_(self, sender):
         with guard("menu"):
             self.quit()
 
+    # ----- the keyboard -----
+    @objc.python_method
+    def bands(self):
+        """[(view, its top left corner in the popover)]."""
+        return ((self.header, 0, 0), (self.pageview, pg.PAGE_X, pg.LIST_Y if self.list_open else pg.PAGE_Y),
+                (self.footer, 0, pg.FOOT_Y))
+
+    @objc.python_method
+    def focus_regions(self):
+        """[(band name, the region in its view, the same region in popover coordinates)]."""
+        return [(view.name, r, pg.Region(r.x + dx, r.y + dy, r.w, r.h, r.action, r.arg))
+                for view, dx, dy in self.bands() for r in view.regions()]
+
+    @objc.python_method
+    def focused(self):
+        return next((item for item in self.focus_regions()
+                     if item[1].action and (item[0], round(item[1].x), round(item[1].y)) == self.focus), None) if self.focus else None
+
+    @objc.python_method
+    def focused_in(self, band):
+        if not self.focus or self.focus[0] != band:
+            return None
+        found = self.focused()
+        return found[1] if found else None
+
+    @objc.python_method
+    def set_focus(self, item):
+        self.focus = (item[0], round(item[1].x), round(item[1].y)) if item else None
+        for view, _, _ in self.bands():
+            view.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def drop_focus(self):
+        if self.focus:
+            self.set_focus(None)
+
+    @objc.python_method
+    def key(self, code, shift=False):
+        """Arrows and Tab move, Return and Space press, Esc closes the list of worlds, then the popover."""
+        what = KEYS.get(code)
+        if what is None:
+            return False
+        if what == "escape":
+            if self.list_open:
+                self.list_open = False
+                self.render_popover()
+            else:
+                self.close_popover()
+            return True
+        current = self.focused()
+        if what == "press":
+            if current:
+                self.clicked(current[1])
+            return True
+        if what == "next" and shift:
+            what = "prev"
+        everything = self.focus_regions()
+        target = pg.move_focus([item[2] for item in everything], current[2] if current else None, what)
+        self.set_focus(next((item for item in everything if item[2] == target), None))
+        return True
+
     # ----- what a click does -----
     @objc.python_method
     def flip(self, key):
-        """A toggle on the Settings page (or in the right click menu)."""
+        """A switch on the Menu bar page (or in the right click menu)."""
         self.snap.prefs[key] = menubar.toggle_pref(key)
         if key == "menubar_count":
             self.last_icon = None                                  # the number beside the icon appears or goes at once
         elif key == "cats":
             self.luck = random.random() if cat.wanted() else None
         self.render()
-        if self.popover.isShown():
+
+    @objc.python_method
+    def scroll(self, step):
+        top = pg.world_top(len(self.snap.rows), self.top + step)
+        if top != self.top:
+            self.top = top
             self.render_popover()
 
     @objc.python_method
+    def begin(self, world, action):
+        """Say at once that it was asked for. Returns the token its answer has to carry."""
+        self.tokens += 1
+        self.pending[world] = pg.Pending(world, action, self.tokens, since=time.monotonic())
+        self.render()
+        return self.tokens
+
+    @objc.python_method
+    def answer(self, world, action, token=0, how="now"):
+        """What run_async calls when it is done, on the button's own thread: hop to the main one."""
+        def done(message):
+            AppHelper.callAfter(self.answered, world, action, token, how, message)
+        return done
+
+    @objc.python_method
+    def answered(self, world, action, token, how, message):
+        with guard("answer"):
+            failed = isinstance(message, menubar.Failed)
+            p = self.pending.get(world)
+            if action == "set":                                    # only a problem or a restart is news, and never over a button at work
+                busy = p is not None and p.phase == "working"
+                p = pg.Pending(world, action) if (failed or "Restart" in message) and not busy else None
+            elif p is not None and p.token != token:
+                p = None                                           # something else was asked for since
+            if p is not None:
+                after = pg.finish(p, str(message), failed, how, time.monotonic())
+                if after is None:
+                    self.pending.pop(world, None)
+                else:
+                    self.pending[world] = after
+            self.render()
+            self.poller.wake()
+
+    @objc.python_method
     def clicked(self, region):
-        action = region.action
+        action, arg = region.action, region.arg
         if action == "copy":
-            platform.copy_to_clipboard(region.arg)
-            self.pageview.copied(region.arg)
+            platform.copy_to_clipboard(arg)
+            self.pageview.copied(arg)
         elif action == "page":
-            self.page = region.arg
+            self.page, self.start, self.list_open = arg, 0, False
             self.render_popover()
-        elif action == "server":                                   # a chip: the pages are about this server now
-            self.server = region.arg
+        elif action == "worlds":                                   # the picker: open or close the list
+            self.list_open = not self.list_open
+            names = [r.name for r in self.snap.rows]
+            if self.list_open and self.server in names:
+                self.top = pg.world_top(len(names), names.index(self.server) - pg.WORLDS_SHOWN + 1)
             self.render_popover()
-        elif action == "sub":                                      # a tab of the Server settings page
-            self.sub = region.arg
+        elif action == "world":                                    # a row of the list, or the banner about another world
+            self.server, self.start, self.list_open = arg, 0, False
             self.render_popover()
-        elif action == "set":                                      # a switch or stepper there: show it at once, the server confirms
-            name, key, value = (region.arg.split("\t") + ["", ""])[:3]
+        elif action == "scroll":
+            self.scroll(int(arg) * pg.WORLDS_SHOWN)
+        elif action == "players":
+            self.start = int(arg)
+            self.render_popover()
+        elif action == "sub":                                      # a small tab inside Settings or More
+            if self.page == "settings":
+                self.sub = arg
+            else:
+                self.more = arg
+            self.render_popover()
+        elif action == "more":                                     # the banner about Docker or the background helper
+            self.page, self.more = "more", arg
+            self.render_popover()
+        elif action == "dismiss":
+            self.pending.pop(arg, None)
+            self.render()
+        elif action == "set":                                      # a switch or stepper: show it at once, the server confirms
+            name, key, value = (arg.split("\t") + ["", ""])[:3]
             row = self.snap.row(name)
             if row is not None and key in row.settings:
                 row.settings[key] = value
             self.render_popover()
-            menubar.run_async("set", region.arg, done=lambda message: self.poller.wake())
+            menubar.run_async("set", arg, done=self.answer(name, "set"))
         elif action == "toggle":
-            self.flip(region.arg)
+            self.flip(arg)
+        elif action == "address":
+            self.edit_address()
         elif action == "quit":
             self.quit()
+        elif action in ("dashboard", "portal"):
+            menubar.run_async(action, arg)
         else:
             how = "now"
+            busy = self.pending.get(arg)
+            if action == "invite" and busy is not None and busy.phase == "working":
+                menubar.run_async(action, arg)                      # the button at work keeps the line; this one notifies
+                return
             if action in ("stop", "restart"):
-                choice = self.ask(pg.warning(self.snap.row(region.arg), action))
+                choice = self.ask(pg.warning(self.snap.row(arg), action))
                 if choice is None:
                     return
                 how = choice
-            menubar.run_async(action, region.arg, how, done=lambda message: self.poller.wake())
-            AppHelper.callLater(1.0, self.poller.wake)
+            token = self.begin(arg, action)                        # "Starting..." shows before the work begins
+            menubar.run_async(action, arg, how, done=self.answer(arg, action, token, how))
+            self.poller.wake()
 
     @objc.python_method
     def ask(self, warning):
@@ -959,6 +1420,37 @@ class McController(NSObject):
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
         answer = alert.runModal()
         return {AppKit.NSAlertFirstButtonReturn: "warn", AppKit.NSAlertSecondButtonReturn: "now"}.get(answer)
+
+    @objc.python_method
+    def edit_address(self):
+        """Ask where mc serv is (More, Menu bar)."""
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Where is mc serv?")
+        alert.setInformativeText_("An address on this Mac, for example localhost:8080.")
+        field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 260, 24))
+        field.setStringValue_(self.snap.portal_address)
+        alert.setAccessoryView_(field)
+        for label in ("Save", "Cancel"):
+            alert.addButtonWithTitle_(label)
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        if alert.runModal() != AppKit.NSAlertFirstButtonReturn:
+            return
+        message = menubar.perform("address", str(field.stringValue()))
+        if isinstance(message, menubar.Failed):
+            self.tell("That address can't be used", str(message))
+            return
+        self.snap.portal, self.snap.portal_address = "", menubar.portal_address()
+        if self.collector is not None:
+            self.collector.refresh_soon()
+        self.poller.wake()
+        self.render()
+
+    @objc.python_method
+    def tell(self, title, text):
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(title)
+        alert.setInformativeText_(text)
+        alert.runModal()
 
     # ----- leaving -----
     @objc.python_method
@@ -985,6 +1477,21 @@ def write_png(view, path):
     rep.representationUsingType_properties_(AppKit.NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(str(path), True)
 
 
+def preview_window(ctl):
+    """Put the popover's content in a window nobody sees (it gives the right scale and light/dark), on a plain background."""
+    root = ctl.popover.contentViewController().view()
+    ctl.root.backdrop = True
+    window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        NSMakeRect(0, 0, pg.POP_W, pg.POP_H), AppKit.NSWindowStyleMaskBorderless, AppKit.NSBackingStoreBuffered, False)
+    window.setContentView_(root)
+    return window, root
+
+
+LOOKS = (("light", "NSAppearanceNameAqua"), ("dark", "NSAppearanceNameDarkAqua"))
+PREVIEW_PAGES = ([("overview", None), ("players", None)] + [("settings", sub) for sub in pg.SERVER_SUBS]
+                 + [("more", sub) for sub in pg.MORE_SUBS] + [("worlds", None)])
+
+
 def preview(out_dir, snap):
     """`mc menubar preview`: draw the icon and every page with the real Cocoa code, light and dark, into PNG files. Returns the
     paths. Nothing is shown on screen and no icon starts: this is how to see what the drawing code really produces."""
@@ -1000,16 +1507,14 @@ def preview(out_dir, snap):
     ctl = McController.alloc().init()
     ctl.build_popover()
     ctl.snap = snap
-    ctl.set_geo(pg.frame(len(snap.rows) > 1))                                                    # as it would open: with chips for several servers
-    root = ctl.popover.contentViewController().view()
-    window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(                       # a window nobody sees gives the right scale
-        NSMakeRect(0, 0, pg.POP_W, ctl.geo.height), AppKit.NSWindowStyleMaskBorderless, AppKit.NSBackingStoreBuffered, False)
-    window.setContentView_(root)
-    pages = [(page, None) for page in pg.PAGES if page != "server"] + [("server", sub) for sub in pg.SERVER_SUBS]
-    for look, name in (("light", AppKit.NSAppearanceNameAqua), ("dark", AppKit.NSAppearanceNameDarkAqua)):
-        window.setAppearance_(NSAppearance.appearanceNamed_(name))
-        for page, sub in pages:
-            ctl.page, ctl.sub = page, sub or "play"
+    window, root = preview_window(ctl)
+    for look, name in LOOKS:
+        window.setAppearance_(NSAppearance.appearanceNamed_(getattr(AppKit, name)))
+        _tinted.clear()
+        for page, sub in PREVIEW_PAGES:
+            ctl.list_open = page == "worlds"
+            ctl.page = "overview" if ctl.list_open else page
+            ctl.sub, ctl.more = (sub or "play") if page == "settings" else "play", (sub or "world") if page == "more" else "world"
             ctl.render_popover()
             path = f"{out_dir}/{page}{'-' + sub if sub else ''}-{look}.png"
             write_png(root, path)
@@ -1017,11 +1522,11 @@ def preview(out_dir, snap):
     return files
 
 
-def main(lock, stay):
+def main(lock, stay, restarted=False):
     print(f"menubar: started pid={os.getpid()} stay={stay} python={sys.executable}", flush=True)
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)      # no Dock icon, no menu bar of its own
     app.setApplicationIconImage_(cube_image("good", dot=False, size=128.0))      # the grass block in alerts instead of Python's rocket
     controller = McController.alloc().init()
-    controller.setup(lock, stay)
+    controller.setup(lock, stay, restarted)
     AppHelper.runEventLoop(installInterrupt=True)

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import backups, events, nbt, platform
+from . import backups, datapacks, events, nbt, platform
 from .atomic import write_atomic
 from .core import die, dir_size, info, need_gb, ok, require_disk, safe_filename, warn
 
@@ -44,6 +44,21 @@ def read_level(path):
         return _summary(nbt.load_file(path))
     except nbt.NbtError:
         return None
+
+
+def read_seed(folder):
+    """The seed of the world in `folder`, or None when it can't be read. Minecraft 26.1 and newer keep it in
+    data/minecraft/world_gen_settings.dat, older ones in level.dat. A seed is private: don't print or log what this returns."""
+    newer = Path(folder) / "data" / "minecraft" / "world_gen_settings.dat"
+    if newer.is_file():
+        try:
+            data = nbt.load_file(newer).get("data")
+        except nbt.NbtError:
+            return None                     # never fall back to an older seed left behind in level.dat
+        seed = data.get("seed") if isinstance(data, dict) else None
+    else:
+        seed = (read_level(Path(folder) / "level.dat") or {}).get("seed")
+    return seed if isinstance(seed, int) else None
 
 
 def read_level_in_zip(zpath):
@@ -148,30 +163,131 @@ def format_row(r):
 
 
 # ---------- a fresh world ----------
-def new_world(s, seed=None, kind="normal", name=None):
-    """Put the current world aside (into backups/) and set the server up to make a new one the next time it starts."""
+def has_world(s):
+    """True when the server has made a world: its folders hold something besides data packs."""
+    return any(p.name not in ("datapacks", "session.lock", ".DS_Store")
+               for d in s.world_dirs() if d.is_dir() for p in d.iterdir())
+
+
+def _stage_datapacks(packs, stage):
+    """Copy the old world's datapacks/ to `stage` (same disk) before anything is moved. Returns how many packs that is."""
+    shutil.rmtree(stage, ignore_errors=True)            # left by a try that was killed: only ever a copy
+    if not packs.is_dir():
+        return 0
+    try:
+        stage.mkdir(parents=True)
+        platform.clone_tree(packs, stage / "datapacks", ignore=shutil.ignore_patterns(".DS_Store"))       # follows links
+    except OSError as e:
+        die(f"The data packs couldn't be copied, so nothing was changed: {e}")
+    return sum(1 for p in (stage / "datapacks").iterdir()
+               if not p.name.startswith(".") and (p.is_dir() or p.suffix.lower() == ".zip"))
+
+
+def _swap_worlds(s, stage, folder, seed, kind):
+    """Move the old world aside, put the staged data packs in the new world's folder and write the settings: all of it or none.
+    Returns what move_world_aside moved."""
+    old = s.world_name
+    props = s.dir / "server.properties"
+    before = props.read_bytes() if props.exists() else None
+    moved, fresh = [], None
+    try:
+        moved = backups.move_world_aside(s, "new-world")
+        if (stage / "datapacks").is_dir():
+            (s.dir / folder).mkdir()
+            fresh = s.dir / folder
+            (stage / "datapacks").rename(fresh / "datapacks")
+        s.set_prop("level-seed", seed)
+        if kind != "same":
+            s.set_prop("level-type", f"minecraft:{kind}")
+        if folder != old:
+            s.set_prop("level-name", folder)
+    except BaseException as e:
+        try:
+            if fresh is not None:
+                shutil.rmtree(fresh)                     # only the copy of the data packs made a moment ago
+            backups.put_world_back(moved)
+        except OSError as again:
+            die(f"The new world couldn't be set up, and the old one couldn't be put back. It is safe in "
+                f"backups/{s.name}/{moved[0][1].name}: {again}")
+        if before is not None:
+            write_atomic(props, before)
+        if isinstance(e, OSError):
+            die(f"The new world couldn't be set up, so the old one was put back: {e}")
+        raise
+    return moved
+
+
+def _forget_gone_packs(s, kept):
+    """datapacks.lock.json lists the packs that came from Modrinth: drop the ones the new world doesn't have, or mc would call
+    them installed (and `mc datapack update` would bring them back). The old list is kept beside the old world."""
+    try:
+        lock = datapacks.read_lock(s)
+        here = set(datapacks.list_packs(s))
+        left = {k: e for k, e in lock.items() if e.get("filename") in here}
+        if left != lock:
+            shutil.copy2(s.dir / datapacks.LOCK, s.backups_dir / f"{kept}.{datapacks.LOCK}")
+            datapacks.write_lock(s, left)
+    except Exception as e:              # noqa: BLE001 - the new world is set up: a bad list mustn't report that as failed
+        warn(f"Couldn't update the list of data packs: {e}")
+
+
+def new_world(s, seed=None, kind="normal", name=None, *, same_seed=False, backup=False, keep_datapacks=False):
+    """Put the current world aside (into backups/) and set the server up to make a new one the next time it starts.
+
+    kind "same" leaves level-type as it is (a type from a mod stays). same_seed uses the present world's seed. backup makes a
+    full zip and checks it before anything is changed. keep_datapacks copies the old world's datapacks/ into the new world's
+    folder, so the packs are there before the first terrain is made. When something fails, the old world and server.properties
+    stay as they were. No seed, given or read, is printed or logged: a seed is private.
+    Returns {"kept": the folder in backups/ or None, "backup": the zip's name or None, "datapacks": how many came along}."""
     kind = (kind or "normal").lower()
-    if kind not in WORLD_TYPES:
-        die(f"The world type is one of: {', '.join(WORLD_TYPES)}.")
+    if kind != "same" and kind not in WORLD_TYPES:
+        die(f"The world type is one of: same, {', '.join(WORLD_TYPES)}.")
     seed = "" if seed is None else str(seed).strip()
     if not SEED_RE.match(seed):
         die("A seed is up to 64 letters, digits, spaces and - _ . , (no other characters).")
+    if seed and same_seed:
+        die("Ask for the same seed or give one, not both.")
     if name is not None:
         from .servers import check_world_name
         check_world_name(name)
     with s.op_lock("making a new world"):
         s.require_stopped("make a new world")
+        folder = name or s.world_name
+        if folder != s.world_name and any((s.dir / (folder + end)).exists() for end in ("", *backups.DIMENSION_SUFFIXES)):
+            die(f"'{folder}' is already there in the server folder. Pick another name.")
+        how = "with the seed you gave" if seed else ""
+        if same_seed:
+            found = read_seed(s.world_dir)
+            if found is None:
+                die("The seed of this world can't be read, so nothing was changed. Choose a random seed, or give one.")
+            seed, how = str(found), "with the same seed"
         s.backups_dir.mkdir(parents=True, exist_ok=True)
         require_disk(s.backups_dir, need_gb(sum(dir_size(w) for w in s.world_dirs())), "keep the old world")
-        backups.move_world_aside(s, "new-world")
-        s.set_prop("level-seed", seed)
-        s.set_prop("level-type", f"minecraft:{kind}")
-        if name and name != s.world_name:
-            s.set_prop("level-name", name)
-    events.add(s.name, "info", f"new {kind} world prepared" + (f" with seed {seed}" if seed else ""))
-    ok(f"'{s.name}' will make a new {kind} world" + (f" (seed {seed})" if seed else "") + " when it starts. The old one is kept in backups/.")
+        made = None
+        if backup and has_world(s):
+            try:
+                made = backups.make_backup(s, label="before-new-world")      # not "world-": pruning never removes it
+            except OSError as e:
+                die(f"The backup couldn't be made, so nothing was changed: {e}")
+            if backups.status(made) != "verified":
+                die("The backup failed its check, so nothing was changed. Fix the world or free disk space, then try again.")
+        stage = s.state_dir / "new-world"
+        try:
+            packs = _stage_datapacks(s.world_dir / "datapacks", stage) if keep_datapacks else 0
+            moved = _swap_worlds(s, stage, folder, seed, kind)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        kept = moved[0][1].name if moved else None
+        if kept:
+            _forget_gone_packs(s, kept)
+    what = "a new world" if kind == "same" else f"a new {kind} world"
+    events.add(s.name, "info", " ".join(x for x in ("new", "" if kind == "same" else kind, "world prepared", how) if x))
+    ok(f"'{s.name}' will make {what}{' ' + how if how else ''} when it starts. The old one is kept in backups/.")
+    if packs:
+        info(f"  Data packs already in the new world's folder: {packs}")
     if s.has_mod("chunky"):
         info(f"  After the first start you can pre-generate it: mc -s {s.name} pregen start")
+    return {"kept": kept, "backup": made.name if made else None, "datapacks": packs}
 
 
 # ---------- singleplayer saves ----------

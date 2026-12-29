@@ -329,7 +329,7 @@ def backup_lab(make_server, monkeypatch):
     monkeypatch.setattr(agent, "watch_joins", lambda s, st: None)
     monkeypatch.setattr(agent.idle, "check", lambda s, st, now: None)
     told, calls = [], []
-    monkeypatch.setattr(agent.alerts, "deliver", lambda level, server, text, log: told.append(text))
+    monkeypatch.setattr(agent.alerts, "deliver", lambda level, server, text, log, record=True: told.append(text))
     monkeypatch.setattr(agent.backups, "status", lambda made: "verified")
     pruned = []
     monkeypatch.setattr(agent.backups, "prune", lambda *a, **k: pruned.append(1))

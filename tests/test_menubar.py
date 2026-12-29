@@ -1,4 +1,4 @@
-"""The menu bar icon: the grass block, the six pages, the buttons, and when the icon lives. Offline, and no AppKit needed: the
+"""The menu bar icon: the grass block, the pages, the buttons, the keyboard, and when the icon lives. Offline, and no AppKit needed: the
 Cocoa layer is exercised against a recording stand-in, so typos in its own logic show up here instead of on the Mac."""
 import importlib
 import json
@@ -10,6 +10,7 @@ import threading
 import time
 import types
 import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import psutil
 import pytest
@@ -22,6 +23,13 @@ from mcctl.core import Fail
 from mcctl.resources import ServerStats, SystemStats
 
 LAN = "10.77.88.99"                       # a distinctive fake Wi-Fi address: if it shows up on any page, something leaked
+REAL_PORTAL_ANSWERS = menubar.portal_answers
+
+
+@pytest.fixture(autouse=True)
+def no_portal(monkeypatch):
+    """Tests stay offline: whatever runs on port 8080 of this Mac is none of their business."""
+    monkeypatch.setattr(menubar, "portal_answers", lambda url: False)
 
 
 @pytest.fixture
@@ -60,6 +68,27 @@ def snap(*rows, **kw):
 
 FULL_NET = {"vpn_on": True, "share_mode": "hidden", "docker": True, "tunnel": "ok", "forward_state": "running", "port": 49333,
             "proxy_up": True, "exit": "Amsterdam, NL", "latency": 84.0, "mac_vpn": True, "proton_lan": False, "forward_server": "main"}
+
+
+def every_view(s, pending=None, luck=None):
+    """[(name, blocks, height)] for every tab, every small tab and the list of worlds."""
+    out = [(page, pg.build_page(page, s, None, luck, None, pending), pg.PAGE_H) for page in ("overview", "players")]
+    out += [(f"settings {sub}", pg.build_page("settings", s, None, luck, sub, pending), pg.PAGE_H) for sub in pg.SERVER_SUBS]
+    out += [(f"more {sub}", pg.build_page("more", s, None, luck, sub, pending), pg.PAGE_H) for sub in pg.MORE_SUBS]
+    out.append(("worlds", pg.worlds_page(s, None, pending, 0, luck), pg.LIST_H))
+    return out
+
+
+def kinds(blocks):
+    return [b.kind for b in blocks]
+
+
+def labels(blocks):
+    return {b.label: b for b in blocks}
+
+
+def button_labels(blocks):
+    return [b.label for b in blocks[-1].buttons]
 
 
 def text_of(blocks):
@@ -173,54 +202,115 @@ def busy_everything(monkeypatch):
     """The fullest snapshot there is: every page at its worst."""
     for i in range(10):
         events.add("main", "start", "started with a rather long description " * 3, when=1_700_000_000 + i)
-    rows = [row(players=[f"Player{n}" for n in range(12)], addresses=[("This Mac", "localhost:25565"), ("Wi-Fi", f"{LAN}:25565"),
-                                                                       ("Internet", "203.0.113.2:49333")]),
-            row("modded", players=[]), row("third")]
-    return snap(*rows, net=dict(FULL_NET), wanted_vpn=True)
+    full = [("This Mac", "localhost:25565"), ("Wi-Fi", f"{LAN}:25565"), ("Internet", "203.0.113.2:49333")]
+    rows = [row(players=[f"Player{n}" for n in range(12)], addresses=full), row("modded", state="crashed", players=[]), row("third")]
+    rows += [row(f"world-with-a-very-long-name-{n}", state="stopped", players=[]) for n in range(9)]
+    return snap(*rows, net=dict(FULL_NET), wanted_vpn=True, agent="down")
 
 
 def test_every_page_fits_its_space_and_stays_ascii(monkeypatch):
     s = busy_everything(monkeypatch)
-    for page in pg.PAGES:
-        blocks = pg.build_page(page, s, "main")
-        placed, total = pg.layout(blocks)
-        assert total <= pg.PAGE_H, f"{page} is {total} points tall, the page has {pg.PAGE_H}"
-        for t in text_of(blocks):
-            assert all(32 <= ord(c) < 127 or c == "\t" for c in t), (page, t)
+    why = pg.Pending("main", "start", phase="failed", message="Couldn't start: " + "a long reason that goes on and on " * 6)
     stopped = snap(row(state="stopped", players=[]), net={"vpn_on": False, "mac_vpn": False})
-    for page in pg.PAGES:                                                          # and nothing needs a running server to draw
-        for luck in (None, 0.0):
-            assert pg.layout(pg.build_page(page, stopped, "main", luck))[1] <= pg.PAGE_H
-            assert pg.layout(pg.build_page(page, snap(), None, luck))[1] <= pg.PAGE_H
+    served = snap(row(mcserve=True))
+    for name, what in (("full", s), ("stopped", stopped), ("empty", snap()), ("mc serv", served)):
+        for pending in (None, {"main": why}, {"main": pg.Pending("main", "stop")}):
+            for luck in (None, 0.0):
+                for view, blocks, height in every_view(what, pending, luck):
+                    total = pg.layout(blocks, height=height)[1]
+                    assert total <= height, f"{name} / {view} is {total} points tall, there are {height}"
+                    for t in text_of(blocks):
+                        assert all(32 <= ord(c) < 127 or c in "\t\n" for c in t), (view, t)
 
 
-def test_overview_reads_like_the_server_and_ends_with_its_buttons():
+def test_everything_that_can_be_clicked_is_big_enough_and_nothing_overlaps(monkeypatch):
+    s = busy_everything(monkeypatch)
+    s.portal = "http://localhost:8080"
+    stopped = snap(row(state="stopped", players=[]))
+    views = every_view(s) + every_view(stopped) + every_view(snap(row(mcserve=True)))
+    for view, blocks, height in views:
+        regions = [r for p in pg.layout(blocks, height=height)[0] for r in p.regions]
+        for r in regions:
+            assert r.w >= pg.MIN_HIT and r.h >= pg.MIN_HIT, (view, r)
+            assert 0 <= r.x and r.x + r.w <= pg.PAGE_W + 0.01 and 0 <= r.y and r.y + r.h <= height, (view, r)
+        for i, a in enumerate(regions):
+            for b in regions[i + 1:]:
+                assert a.x + a.w <= b.x + 0.01 or b.x + b.w <= a.x + 0.01 or a.y + a.h <= b.y or b.y + b.h <= a.y, (view, a, b)
+    for regions in (pg.header_regions(s, "overview"), pg.footer("main", "http://localhost:8080")):
+        assert all(r.w >= pg.MIN_HIT and r.h >= pg.MIN_HIT and 0 <= r.x and r.x + r.w <= pg.POP_W for r in regions)
+
+
+def test_every_button_and_switch_has_a_tip_and_something_to_say(monkeypatch):
+    s = busy_everything(monkeypatch)
+    for view, blocks, height in every_view(s) + every_view(snap(row(state="stopped", players=[]))):
+        for p in pg.layout(blocks, height=height)[0]:
+            for r in p.regions:
+                assert r.spoken or r.tip, (view, r)
+                if p.block.kind in ("buttons", "stepper", "toggle", "world") and r.action:
+                    assert r.tip, (view, r)
+    assert all(r.spoken for r in (*pg.header_regions(s, "more"), *pg.footer("main", "u")))
+
+
+def test_overview_shows_status_players_address_and_memory_and_ends_with_its_buttons():
     blocks = pg.build_page("overview", snap(row()), "main")
-    kinds = [(b.kind, b.label) for b in blocks]
-    assert kinds[:3] == [("hero", "Online"), ("kv", "Players"), ("kv", "Join")]
-    assert [k for k, _ in kinds[3:]] == ["bar", "bar", "bar", "buttons"]
+    assert [(b.kind, b.label) for b in blocks][:-1] == [("hero", "Online"), ("kv", "Players"), ("kv", "Address"), ("bar", "Memory")]
     values = {b.label: b.value for b in blocks if b.kind in ("kv", "bar")}
-    assert values["Players"] == "2 / 20" and values["Tick"] == "3.2 ms | 20.0 TPS"
-    assert values["Memory"] == "3.1 / 8 GB" and values["Join"] == f"{LAN}:25565"
+    assert values == {"Players": "2 of 20", "Address": f"{LAN}:25565", "Memory": "3.1 of 8 GB"}   # technical numbers are under More
+    assert button_labels(blocks) == ["Stop", "Restart", "Back up"]
+    assert labels(blocks)["Players"].action == "page" and labels(blocks)["Address"].copy == f"{LAN}:25565"
     stopped = pg.build_page("overview", snap(row(state="stopped", players=[])), "main")
-    assert [(b.kind, b.label) for b in stopped if b.kind in ("hero", "kv")] == [("hero", "Stopped"), ("kv", "Last backup")]
-    assert pg.build_page("overview", snap(), None)[0].label == "No servers yet"
+    assert [(b.kind, b.label) for b in stopped][:-1] == [("hero", "Stopped"), ("kv", "Last backup"), ("kv", "Address")]
+    assert pg.build_page("overview", snap(), None)[0].label == "No worlds yet"
 
 
-def test_players_page_lists_names_marks_ops_and_caps_the_list():
+def test_the_overview_says_when_another_world_or_the_helper_needs_a_look():
+    s = snap(row(), row("sky", state="crashed", players=[]))
+    banner = pg.build_page("overview", s, "main")[0]
+    assert (banner.kind, banner.label, banner.level, banner.action, banner.arg) == ("banner", "sky crashed", "bad", "world", "sky")
+    assert pg.build_page("overview", s, "sky")[0].kind == "hero"                             # its own page shows it already
+    down = pg.build_page("overview", snap(row(), agent="down"), "main")[0]
+    assert (down.action, down.arg) == ("more", "activity")
+    net = pg.build_page("overview", snap(row(), net={"vpn_on": True, "tunnel": "down"}, wanted_vpn=True), "main")[0]
+    assert (net.label, net.action, net.arg) == ("Internet play is down", "more", "internet")
+
+
+def test_more_holds_the_technical_numbers():
+    blocks = pg.build_page("more", snap(row()), "main")
+    assert blocks[0].kind == "tabs" and [b.arg for b in blocks[0].buttons] == list(pg.MORE_SUBS) and blocks[0].buttons[0].primary
+    by = labels(blocks)
+    assert by["Tick"].value == "3.2 ms | 20.0 TPS" and by["CPU"].value == "5%" and by["Port"].value == "25565"
+    assert by["Version"].value == "26.3 Fabric" and by["Up for"].value == "1h 1m"
+    assert by["Whitelist"].value == "on | 4 players" and by["Operators and bans"].value == "2 ops | 1 banned"
+    assert by["Last backup"].value == "2 h ago | 6 kept"
+    stopped = labels(pg.build_page("more", snap(row(state="stopped", players=[])), "main", sub="world"))
+    assert "Tick" not in stopped and "Port" in stopped
+
+
+def test_players_page_lists_names_marks_ops_and_reaches_the_rest():
     blocks = pg.build_page("players", snap(row(players=["steve", "Alex", "Zed"])), "main")
     players = [(b.label, b.tag) for b in blocks if b.kind == "player"]
     assert players == [("Alex", "OP"), ("steve", ""), ("Zed", "")]               # sorted without regard to case
     assert blocks[0].label == "Online (3 of 20)"
-    many = pg.build_page("players", snap(row(players=[f"p{n}" for n in range(9)])), "main")
-    assert sum(b.kind == "player" for b in many) == pg.MAX_PLAYERS_SHOWN and any(b.label == "+6 more" for b in many)
+    names = [f"p{n:02d}" for n in range(11)]
+    many = pg.build_page("players", snap(row(players=names)), "main")
+    more = next(b for b in many if b.kind == "more")
+    assert sum(b.kind == "player" for b in many) == pg.PLAYERS_SHOWN == 8
+    assert (more.label, more.action, more.arg) == ("+3 more", "players", "8")
+    why = {"main": pg.Pending("main", "invite", phase="failed", message="Couldn't copy the invite: " + "no clipboard " * 9)}
+    short = pg.build_page("players", snap(row(players=names)), "main", pending=why)
+    assert sum(b.kind == "player" for b in short) == 6 and pg.layout(short)[1] <= pg.PAGE_H         # a message takes the room of two
+    rest = pg.build_page("players", snap(row(players=names)), "main", start=8)
+    assert [b.label for b in rest if b.kind == "player"] == names[8:]
+    assert next(b for b in rest if b.kind == "more").arg == "0"                                   # and round to the start again
     assert pg.build_page("players", snap(row(players=[])), "main")[0].label == "No one online"
     assert "stopped" in pg.build_page("players", snap(row(state="stopped")), "main")[0].label
 
 
 def test_network_page_covers_docker_vpn_forwarding_and_the_address():
     internet = [("This Mac", "localhost:25565"), ("Internet", "203.0.113.2:49333")]
-    blocks = pg.build_page("network", snap(row(addresses=internet), net=dict(FULL_NET)), "main")
+    def network_blocks(s):
+        return pg.build_page("more", s, "main", sub="internet")
+    blocks = network_blocks(snap(row(addresses=internet), net=dict(FULL_NET)))
     shown = {b.label: (b.value, b.level, b.copy) for b in blocks if b.kind == "kv"}
     assert shown["Sharing"][0] == "Hidden" and shown["Wi-Fi"] == ("hidden", "off", "")
     assert shown["Docker"] == ("running", "good", "") and shown["VPN tunnel"] == ("healthy", "good", "")
@@ -229,30 +319,30 @@ def test_network_page_covers_docker_vpn_forwarding_and_the_address():
     assert shown["Exit"][0] == "Amsterdam, NL | 84 ms" and shown["Sign-in proxy"][0] == "up"
     assert shown["This Mac's VPN"] == ("on | blocks the Wi-Fi", "warn", "")
     down = dict(FULL_NET, tunnel="down", port=None, docker=False, forward_state="exited", proxy_up=False, exit=None, mac_vpn=False)
-    shown = {b.label: (b.value, b.level) for b in pg.build_page("network", snap(row(addresses=internet), net=down), "main") if b.kind == "kv"}
+    shown = {b.label: (b.value, b.level) for b in network_blocks(snap(row(addresses=internet), net=down)) if b.kind == "kv"}
     assert shown["Docker"] == ("not running", "bad") and shown["VPN tunnel"] == ("stopped", "bad")
     assert shown["Forwarded port"][0] == "waiting for Proton" and shown["Address"][0] == "not ready"
-    off = {b.label: b.value for b in pg.build_page("network", snap(row(), net={"vpn_on": False}), "main") if b.kind == "kv"}
+    off = {b.label: b.value for b in network_blocks(snap(row(), net={"vpn_on": False})) if b.kind == "kv"}
     assert off["Docker VPN"] == "not set up" and off["This Mac's VPN"] == "off"
-    local = pg.build_page("network", snap(row(addresses=[("Local name", "mc-ab12.local:25565")]), net={"share_mode": "local"}), "main")
+    local = network_blocks(snap(row(addresses=[("Local name", "mc-ab12.local:25565")]), net={"share_mode": "local"}))
     assert any(b.label == "Local name" and b.copy == "mc-ab12.local:25565" for b in local)
 
 
-def test_system_and_activity_pages(monkeypatch):
+def test_mac_and_activity_pages(monkeypatch):
     s = snap(row(), row("modded", state="stopped", players=[]), system=system(on_battery=True, battery=15))
-    blocks = pg.build_page("system", s)
-    labels = {b.label: b for b in blocks}
-    assert labels["CPU"].value == "12%" and labels["Memory"].value == "20.0 / 48 GB" and labels["Disk"].value == "300 GB free"
-    assert labels["Network"].value == "up 12 KB/s | down 1.5 MB/s" and labels["Battery"].level == "warn"
-    assert [b.label for b in blocks if b.kind == "kv" and b.level][-1] == "main"            # only servers that are up
-    assert pg.build_page("system", pg.Snapshot())[0].kind == "note"
+    blocks = pg.build_page("more", s, sub="mac")
+    by = labels(blocks[1:])
+    assert by["CPU"].value == "12%" and by["Memory"].value == "20.0 of 48 GB" and by["Disk"].value == "300 GB free"
+    assert by["Network"].value == "up 12 KB/s | down 1.5 MB/s" and by["Battery"].level == "warn"
+    assert [b.label for b in blocks if b.kind == "kv" and b.level][-1] == "main"            # only worlds that are up
+    assert pg.build_page("more", pg.Snapshot(), sub="mac")[1].kind == "note"
     events.add("main", "backup", "world-1.zip (40 MB, verified)")
     events.add("", "vpn", "forwarded port changed")
-    shown = pg.build_page("activity", s, "main")
+    shown = pg.build_page("more", s, "main", sub="activity")
     recent = [b for b in shown if b.kind == "event"]
     assert [b.value for b in recent] == ["forwarded port changed", "main: world-1.zip (40 MB, verified)"]      # newest first
     assert recent[1].level == "busy" and len(recent[0].label) == 5
-    assert {b.label: b.value for b in shown if b.kind == "kv"} == {"Agent": "running", "Backup (main)": "2 h ago | 6 kept"}
+    assert {b.label: b.value for b in shown if b.kind == "kv"} == {"Background helper": "running"}
 
 
 # ---------- the cat ----------
@@ -270,65 +360,50 @@ def made_for(where):
     return {art for art, _color, _mood in cat.everything(cat.WHERE[where])}
 
 
-def test_a_cat_shows_up_now_and_then_in_an_empty_corner():
+def test_a_cat_shows_up_now_and_then_on_an_empty_page():
     stopped = snap(row(state="stopped", players=[]))
     quiet = snap(row(players=[]))
     last = pg.CAT_CHANCE - 0.001
-    assert cats(pg.build_page("overview", stopped, "main", luck=0.0)) == [art_of("stopped", 0.0)]     # a sleeping one for a stopped server
-    assert cats(pg.build_page("overview", stopped, "main", luck=last)) == [art_of("stopped", last)]
     assert cats(pg.build_page("players", quiet, "main", luck=0.0)) == [art_of("quiet", 0.0)]
     assert cats(pg.build_page("players", quiet, "main", luck=last)) == [art_of("quiet", last)]
-    assert cats(pg.build_page("players", stopped, "main", luck=0.0)) == [art_of("stopped", 0.0)]
-    assert cats(pg.build_page("activity", quiet, "main", luck=0.0)) == [art_of("log", 0.0)]          # nothing in the log yet
-    assert cats(pg.build_page("activity", quiet, "main", luck=last)) == [art_of("log", last)]
-    for luck in (None, pg.CAT_CHANCE, 0.9):                                                              # no luck, or cats switched off
-        for page in pg.PAGES:
-            assert cats(pg.build_page(page, stopped, "main", luck)) == []
-            assert cats(pg.build_page(page, quiet, "main", luck)) == []
-    seen = {cats(pg.build_page("overview", stopped, "main", luck=i / 1000 * pg.CAT_CHANCE))[0] for i in range(1000)}
+    assert cats(pg.build_page("players", stopped, "main", luck=0.0)) == [art_of("stopped", 0.0)]     # a sleeping one for a stopped world
+    assert cats(pg.build_page("more", quiet, "main", luck=0.0, sub="activity")) == [art_of("log", 0.0)]     # nothing in the log yet
+    assert cats(pg.build_page("overview", snap(), None, luck=0.0)) == [art_of("free", 0.0)]          # no worlds at all
+    for luck in (None, pg.CAT_CHANCE, 0.9):                                                          # no luck, or cats switched off
+        assert not any(cats(blocks) for _, blocks, _ in every_view(stopped, luck=luck) + every_view(quiet, luck=luck))
+    seen = {cats(pg.build_page("players", stopped, "main", luck=i / 1000 * pg.CAT_CHANCE))[0] for i in range(1000)}
     assert len(seen) > 300                                                                               # a lot of different ones can turn up
     assert seen <= made_for("stopped") and any("zzZ" in art for art in seen)                             # only ones that suit a stopped server
     crashed = snap(row(state="crashed", players=[]))
     starting = snap(row(state="starting", players=[]))
-    for page in ("overview", "players"):                                                                 # a crashed server gets a sad cat, a starting one a keen one
-        arts = {cats(pg.build_page(page, crashed, "main", luck=i / 400 * pg.CAT_CHANCE))[0] for i in range(400)}
-        assert arts <= made_for("crashed") and not arts & made_for("stopped") and any("sob" in a or "RIP" in a for a in arts), page
-        arts = {cats(pg.build_page(page, starting, "main", luck=i / 400 * pg.CAT_CHANCE))[0] for i in range(400)}
-        assert arts <= made_for("starting") and not arts & made_for("stopped"), page
+    arts = {cats(pg.build_page("players", crashed, "main", luck=i / 400 * pg.CAT_CHANCE))[0] for i in range(400)}
+    assert arts <= made_for("crashed") and not arts & made_for("stopped") and any("sob" in a or "RIP" in a for a in arts)
+    arts = {cats(pg.build_page("players", starting, "main", luck=i / 400 * pg.CAT_CHANCE))[0] for i in range(400)}
+    assert arts <= made_for("starting") and not arts & made_for("stopped")
 
 
-def test_the_menu_bar_page_and_the_access_tab_have_a_free_corner_for_a_cat():
-    s = snap(row(), net=dict(FULL_NET))
-    for page, sub in (("settings", None), ("server", "access")):
-        assert cats(pg.build_page(page, s, "main", luck=0.0, sub=sub)) == [art_of("free", 0.0)], page
-        assert cats(pg.build_page(page, s, "main", luck=0.9, sub=sub)) == [] and cats(pg.build_page(page, s, "main", sub=sub)) == []
-        assert pg.layout(pg.build_page(page, s, "main", luck=0.0, sub=sub))[1] <= pg.PAGE_H
-    for sub in ("play", "world", "auto"):                                                                # no room there: never a cat
-        assert cats(pg.build_page("server", s, "main", luck=0.0, sub=sub)) == [], sub
-
-
-def test_a_cat_never_takes_the_place_of_real_information():
+def test_a_cat_only_appears_where_there_is_nothing_else():
     busy = snap(row(), net=dict(FULL_NET))
     events.add("main", "start", "started")
-    for page in pg.PAGES:                                                                      # players online, events in the log, a running server
-        if page != "settings":                                                                  # (the Menu bar page has nothing but a free corner)
-            assert cats(pg.build_page(page, busy, "main", luck=0.0)) == [], page
-    assert cats(pg.build_page("overview", busy, "main", luck=0.0)) == [] and cats(pg.build_page("system", busy, luck=0.0)) == []
+    for view, blocks, _ in every_view(busy, luck=0.0):                          # players online, events in the log, a running world
+        assert cats(blocks) == [], view
+    stopped = snap(row(state="stopped", players=[]))
+    for view, blocks, _ in every_view(stopped, luck=0.0):                       # only the pages that would be empty
+        assert not cats(blocks) or any(b.kind == "note" for b in blocks), view
+    assert cats(pg.build_page("overview", stopped, "main", luck=0.0)) == []
 
 
-def test_the_cat_fits_beside_everything_that_is_left_on_its_page_and_is_ascii():
-    for state, players in (("stopped", []), ("running", [])):
-        s = snap(row(state=state, players=players), net=dict(FULL_NET))
-        for page, sub in [(page, None) for page in pg.PAGES] + [("server", sub) for sub in pg.SERVER_SUBS]:
-            blocks = pg.build_page(page, s, "main", luck=0.0, sub=sub)
-            placed, total = pg.layout(blocks)
-            assert total <= pg.PAGE_H, f"{page} with a cat is {total} points tall"
+def test_the_cat_fits_on_its_page_and_is_ascii():
+    for state in ("stopped", "running"):
+        s = snap(row(state=state, players=[]), net=dict(FULL_NET))
+        for view, blocks, height in every_view(s, luck=0.0) + every_view(snap(), luck=0.0):
+            placed, total = pg.layout(blocks, height=height)
+            assert total <= height, f"{view} with a cat is {total} points tall"
             assert not any(p.regions for p in placed if p.block.kind == "cat")                  # a cat is not a button
             for art in cats(blocks):
                 assert all(32 <= ord(c) < 127 or c == "\n" for c in art) and max(map(len, art.splitlines())) <= 40
-    overview, _ = pg.layout(pg.build_page("overview", snap(row(state="stopped", players=[])), "main", luck=0.0))
-    assert [p.block.kind for p in overview][-2:] == ["cat", "buttons"]                         # the cat sits above the pinned buttons
-    assert overview[-2].y + overview[-2].h <= overview[-1].y
+    page, _ = pg.layout(pg.build_page("players", snap(row(state="stopped", players=[])), "main", luck=0.0))
+    assert [p.block.kind for p in page] == ["note", "cat", "buttons"] and page[1].y + page[1].h <= page[2].y
 
 
 def test_cats_follow_mc_cat_off_and_the_environment(monkeypatch):
@@ -342,66 +417,66 @@ def test_cats_follow_mc_cat_off_and_the_environment(monkeypatch):
     assert "menubar" in cli.CAT_AFTER                                                          # and one after `mc menubar`, as after `mc start`
 
 
-# ---------- the popover's frame: hotbar, cards, settings ----------
-def test_the_hotbar_has_a_slot_per_page_and_spans_the_cards_below_it():
-    slots = pg.hotbar()
-    assert [s.arg for s in slots] == list(pg.PAGES) and all(s.action == "page" for s in slots) and len(slots) == 7
-    assert abs(slots[0].x - pg.PAGE_X) < 0.01 and abs(slots[-1].x + slots[-1].w - (pg.PAGE_X + pg.PAGE_W)) < 0.01   # edge to edge with the cards
-    assert all(a.x + a.w <= b.x for a, b in zip(slots, slots[1:]))                               # no slot overlaps the next
-    assert pg.hit_regions(slots, slots[2].x + 3, slots[2].y + 3).arg == "network"
-    assert pg.hit_regions(slots, slots[0].x - 1, slots[0].y) is None and pg.hit_regions(slots, slots[0].x, slots[0].y + pg.SLOT_H) is None
-    assert {s.y for s in pg.hotbar(pg.FRAME_MULTI)} == {pg.FRAME_MULTI.hotbar_y} and pg.FRAME_MULTI.hotbar_y > pg.FRAME.hotbar_y
+# ---------- the popover's frame: picker, tabs, cards, footer ----------
+def test_the_top_is_a_world_picker_and_four_named_tabs():
+    s = snap(row(), row("modded", state="stopped", players=[]))
+    top, *tabs = pg.header_regions(s, "players", "main")
+    assert (top.action, top.x, top.w, top.h) == ("worlds", pg.PAGE_X, pg.PAGE_W, pg.PICKER_H) and "main, Online" in top.spoken
+    assert [t.arg for t in tabs] == list(pg.TABS) and [pg.TAB_TITLES[t.arg] for t in tabs] == ["Overview", "Players", "Settings", "More"]
+    assert all(t.action == "page" and t.role == "tab" and t.h >= pg.MIN_HIT for t in tabs) and [t.on for t in tabs] == [False, True, False, False]
+    assert tabs[0].x == pg.PAGE_X and abs(tabs[-1].x + tabs[-1].w - (pg.PAGE_X + pg.PAGE_W)) < 0.01
+    assert pg.header_regions(s, "players", "main", list_open=True) == (top,)          # the list covers the tabs
+    assert pg.picker(s, "modded") == ("modded", "Stopped", "off") and pg.picker(snap()) == ("No worlds yet", "", "off")
+    assert pg.picker(s, "main", {"main": pg.Pending("main", "stop")}) == ("main", "Stopping...", "busy")
 
 
-def test_the_footer_is_two_quiet_actions_level_with_the_cards_text():
+def test_the_footer_has_the_dashboard_quit_and_mc_serv_only_when_its_page_answers():
     dashboard, quit_ = pg.footer("main")
     assert (dashboard.action, dashboard.arg, quit_.action) == ("dashboard", "main", "quit")
-    assert dashboard.x == pg.PAGE_X and abs(quit_.x + quit_.w - (pg.PAGE_X + pg.PAGE_W)) < 0.01 and dashboard.x + dashboard.w < quit_.x
-    assert pg.FOOTER_LABELS == ("Open Dashboard", "Quit") and dashboard.h == quit_.h == pg.FOOT_H
+    assert dashboard.x == pg.PAGE_X and abs(quit_.x + quit_.w - (pg.PAGE_X + pg.PAGE_W)) < 0.01
+    dashboard, portal, quit_ = pg.footer("main", "http://localhost:8080")
+    assert (portal.action, portal.arg) == ("portal", "http://localhost:8080")
+    assert dashboard.x + dashboard.w <= portal.x and portal.x + portal.w <= quit_.x and portal.h == pg.FOOT_H >= pg.MIN_HIT
 
 
-def test_the_bands_of_the_popover_follow_each_other_with_even_gaps():
-    for f in (pg.FRAME, pg.FRAME_MULTI):
-        header_bottom = f.head_y + pg.HEAD_H
-        assert header_bottom < f.hotbar_y and f.hotbar_y + pg.SLOT_H < f.label_y and f.label_y + pg.LABEL_H < f.page_y
-        assert f.page_y + pg.PAGE_H < f.foot_y and f.foot_y + pg.FOOT_H < f.height
-        assert f.page_y + pg.PAGE_H + pg.BAND_GAP == f.foot_y and f.hotbar_y - (header_bottom if not f.multi else f.chips_y + pg.CHIP_H) == pg.BAND_GAP
-    assert pg.FRAME.chips_y == pg.FRAME_MULTI.chips_y and pg.FRAME_MULTI.height - pg.FRAME.height == pg.CHIP_H + pg.BAND_GAP
-    assert pg.frame(True) == pg.FRAME_MULTI and pg.frame(False) == pg.FRAME and not pg.FRAME.multi and pg.FRAME_MULTI.multi
-    assert pg.PAGE_X * 2 + pg.PAGE_W == pg.POP_W and set(pg.PAGE_TITLES) == set(pg.PAGE_SYMBOLS) == set(pg.PAGES)
+def test_the_bands_of_the_popover_follow_each_other_and_its_size_never_changes():
+    assert pg.PICKER_Y + pg.PICKER_H < pg.TABS_Y and pg.TABS_Y + pg.TABS_H < pg.PAGE_Y and pg.PAGE_Y + pg.PAGE_H < pg.FOOT_Y
+    assert pg.FOOT_Y + pg.FOOT_H < pg.POP_H and pg.PAGE_X * 2 + pg.PAGE_W == pg.POP_W >= 380
+    assert pg.LIST_Y == pg.TABS_Y and pg.LIST_Y + pg.LIST_H == pg.PAGE_Y + pg.PAGE_H            # the list stops where a page stops
 
 
 def test_rows_sit_in_cards_with_a_hairline_between_them():
-    placed, _ = pg.layout(pg.build_page("network", snap(row(), net=dict(FULL_NET)), "main"))
+    placed, _ = pg.layout(pg.build_page("more", snap(row(), net=dict(FULL_NET)), "main", sub="internet"))
     spans = pg.cards(placed)
     assert [len(lines) for _, _, lines in spans] == [1, 7]                                       # Join (2 rows), Internet play (8 rows)
     for y, h, lines in spans:
         assert h > 0 and all(y < line < y + h for line in lines)
     placed, _ = pg.layout(pg.build_page("overview", snap(row()), "main"))
     (y, h, lines), = pg.cards(placed)
-    assert len(lines) == 4 and y >= placed[0].h and y + h <= placed[-1].y                        # five rows below the hero card, buttons outside
+    assert len(lines) == 2 and y >= placed[0].h and y + h <= placed[-1].y                        # three rows below the hero card, buttons outside
     placed, _ = pg.layout(pg.build_page("players", snap(row(players=[])), "main", luck=0.0))
-    assert len(pg.cards(placed)) == 1 and all(p.block.kind in pg.CARD_KINDS for p in placed if p.y >= pg.cards(placed)[0][0] and p.block.kind != "buttons")
-    assert not any(p.block.kind in pg.CARD_KINDS for p in placed if p.block.kind in ("note", "cat"))   # a note and a cat are not rows
+    assert not pg.cards(placed)                                                                  # a note and a cat are not rows
 
 
-def test_the_settings_page_switches_the_icons_own_settings():
+def test_the_menu_bar_page_switches_the_icons_own_settings():
     s = snap(row())
-    toggles = [(b.label, b.value, b.tag) for b in pg.build_page("settings", s, "main") if b.kind == "toggle"]
-    assert toggles == [("Show player count", "on", "menubar_count"), ("Show icon with a server or VPN", "on", "menubar"),
-                       ("Cats", "on", "cats")]
-    s.prefs["cats"] = False
-    blocks = pg.build_page("settings", s, "main")
-    assert [b.value for b in blocks if b.kind == "toggle"] == ["on", "on", "off"]
+    blocks = pg.build_page("more", s, "main", sub="menubar")
+    toggles = [(b.label, b.value, b.tag) for b in blocks if b.kind == "toggle"]
+    assert toggles == [("Show player count", "on", "menubar_count"), ("Show the icon when a world starts", "on", "menubar"),
+                       ("Keep the icon when nothing runs", "on", "menubar_stay"), ("Cats on empty pages", "on", "cats")]
+    assert labels(blocks)["mc serv address"].value == "localhost:8080" and labels(blocks)["mc serv address"].action == "address"
+    s.prefs.update(cats=False, menubar_stay=False)
+    blocks = pg.build_page("more", s, "main", sub="menubar")
+    assert [b.value for b in blocks if b.kind == "toggle"] == ["on", "on", "off", "off"]
+    assert "leaves about 20 seconds" in blocks[-1].label
     placed, total = pg.layout(blocks)
-    assert total <= pg.PAGE_H and [r.arg for p in placed for r in p.regions] == ["menubar_count", "menubar", "cats"]
+    assert total <= pg.PAGE_H
     click = pg.hit(placed, 40, next(p.y for p in placed if p.block.tag == "cats") + 5)
-    assert (click.action, click.arg) == ("toggle", "cats")
-    assert any(b.kind == "hint" for b in blocks)
+    assert (click.action, click.arg, click.role, click.on) == ("toggle", "cats", "check", False)
 
 
 def test_toggling_a_setting_writes_it_and_only_the_icons_own_settings_can_be_toggled():
-    assert menubar.prefs() == {"menubar_count": True, "menubar": True, "cats": True}
+    assert menubar.prefs() == {"menubar_count": True, "menubar": True, "menubar_stay": True, "cats": True}
     assert menubar.toggle_pref("cats") is False and core.setting("cats") is False
     assert menubar.prefs()["cats"] is False
     assert menubar.toggle_pref("cats") is True
@@ -422,17 +497,14 @@ def test_a_players_head_is_the_same_every_time_and_made_of_known_pixels():
     assert len(menuicon.XP_GREEN) == 3 == len(menuicon.OP_GOLD)
 
 
-# ---------- depth: charts, access, the server chips ----------
+# ---------- depth: charts, the invite, the list of worlds ----------
 def test_the_overview_opens_with_a_card_for_the_state_and_a_chart_of_the_last_hour():
     history = {"servers": {"main": {"players": [0, 1, 2, 2, 3], "mspt": [2.0, 3.0]}}, "cpu": [5, 9, 4]}
     hero = pg.build_page("overview", snap(row(), history=history), "main")[0]
     assert (hero.kind, hero.label, hero.level, hero.values, hero.tag) == ("hero", "Online", "good", (0, 1, 2, 2, 3), "players, last hour")
-    assert hero.value == "26.3 Fabric | up 1h 1m"                                                  # the port is in the Join row below it
-    stopped = pg.build_page("overview", snap(row(state="stopped", players=[])), "main")[0]
-    assert stopped.value == "26.3 Fabric | port 25565"                                              # nothing else says it while it is off
-    assert len(hero.value) <= 28                                                                    # the chart takes the right half of the card
-    quiet = pg.build_page("overview", snap(row(state="stopped", players=[], uptime_s=None)), "main")[0]
-    assert (quiet.label, quiet.level, quiet.values, quiet.value) == ("Stopped", "off", (), "26.3 Fabric | port 25565")
+    assert hero.value == "26.3 Fabric | up 1h 1m"
+    quiet = pg.build_page("overview", snap(row(state="stopped", players=[], uptime_s=None), history=history), "main")[0]
+    assert (quiet.label, quiet.level, quiet.values, quiet.value) == ("Stopped", "off", (), "26.3 Fabric")   # no chart of nothing
     assert pg.build_page("overview", snap(row(state="crashed", players=[])), "main")[0].level == "bad"
 
 
@@ -446,62 +518,52 @@ def test_the_hero_chart_starts_after_the_state_word_never_under_it():
     assert pg.hero_chart(pg.PAGE_W) is None                                                        # no room: the word wins, no chart
 
 
-def test_the_players_page_has_an_access_card_and_a_button_that_copies_the_invite():
+def test_the_players_page_has_a_button_that_copies_the_invite():
     blocks = pg.build_page("players", snap(row()), "main")
-    kvs = {b.label: b.value for b in blocks if b.kind == "kv"}
-    assert kvs == {"Whitelist": "on | 4 players", "Operators and bans": "2 ops | 1 banned"}
     button = blocks[-1].buttons[0]
     assert (blocks[-1].kind, button.label, button.action, button.arg) == ("buttons", "Copy invite for friends", "invite", "main")
     assert any(b.kind == "buttons" and b.buttons[0].action == "invite" for b in pg.build_page("players", snap(row(state="stopped")), "main"))
 
 
 def test_the_activity_page_charts_the_last_hour():
-    assert not [b for b in pg.build_page("activity", snap(row()), "main") if b.kind == "spark"]          # no log yet: nothing to chart against
+    assert not [b for b in pg.build_page("more", snap(row()), "main", sub="activity") if b.kind == "spark"]   # no log yet: nothing to chart
     events.add("main", "start", "started")
     history = {"servers": {"main": {"players": [0, 2, 3], "mspt": [2.0, 4.0, 3.0]}}, "cpu": [5, 9, 4]}
-    blocks = pg.build_page("activity", snap(row(), history=history), "main")
+    blocks = pg.build_page("more", snap(row(), history=history), "main", sub="activity")
     charts = {b.label: (b.value, b.values) for b in blocks if b.kind == "spark"}
     assert charts == {"Players": ("2", (0, 2, 3)), "Tick (ms)": ("3.2", (2.0, 4.0, 3.0)), "Mac CPU": ("12%", (5, 9, 4))}
     assert pg.layout(blocks)[1] <= pg.PAGE_H
 
 
-def server(name, level="good"):
-    return pg.Row(name=name, state={"good": "running", "off": "stopped", "bad": "crashed"}[level], players=["x"] if level == "good" else [])
+def test_the_list_has_every_world_with_its_own_start_or_stop():
+    s = snap(row(), row("modded", state="stopped", players=[]), row("test", state="crashed", players=[]),
+             row("family", mcserve=True), portal="http://localhost:8080")
+    blocks = pg.worlds_page(s, "modded")
+    worlds = [b for b in blocks if b.kind == "world"]
+    assert [(b.label, b.value, b.level, b.buttons[0].label, b.buttons[0].action) for b in worlds] == [
+        ("main", "Online, 2 players", "good", "Stop", "stop"), ("modded", "Stopped", "off", "Start", "start"),
+        ("test", "Crashed", "bad", "Start", "start"), ("family", "Online, 2 players, run by mc serv", "good", "Stop", "portal")]
+    assert [b.tag for b in worlds] == ["", "current", "", ""]
+    button, line = pg.layout(blocks, height=pg.LIST_H)[0][1].regions
+    assert (button.action, button.arg, line.action, line.arg) == ("stop", "main", "world", "main") and line.x + line.w <= button.x
+    assert pg.worlds_page(snap(), None)[0].label == "No worlds yet"
 
 
-def test_there_is_a_chip_per_server_and_the_selected_one_is_lit():
-    rows = [server("main"), server("modded", "off"), server("test", "bad")]
-    chips = pg.server_chips(rows, "modded")
-    assert [(c.label, c.level, c.on) for c in chips] == [("main", "good", False), ("modded", "off", True), ("test", "bad", False)]
-    assert [c.region.arg for c in chips] == ["main", "modded", "test"] and all(c.region.action == "server" for c in chips)
-    assert chips[0].region.x == pg.PAGE_X                                                                      # starts at the page margin, like everything else
-    assert all(a.region.x + a.region.w < b.region.x for a, b in zip(chips, chips[1:]))
-    assert pg.hit_regions([c.region for c in chips], chips[1].region.x + 3, pg.FRAME_MULTI.chips_y + 3).arg == "modded"
-    assert pg.server_chips([], None) == () and [c.on for c in pg.server_chips([server("only")], "only")] == [True]
-    assert [c.on for c in pg.server_chips(rows, "nonsense")] == [True, False, False]                          # unknown: the first
+def test_a_long_list_of_worlds_scrolls_and_every_one_can_be_reached():
+    s = snap(*(row(f"w{n:02d}", state="stopped", players=[]) for n in range(12)))
 
-
-def test_too_many_servers_keep_the_selected_one_in_view_and_a_plus_chip_reaches_the_rest():
-    rows = [server(f"server-{i}") for i in range(9)]
-    for selected in ("server-0", "server-4", "server-8"):
-        chips = pg.server_chips(rows, selected)
-        shown = [c for c in chips if c.level]
-        assert any(c.on and c.label == selected for c in shown)                                                 # the selected chip is always there
-        assert chips[-1].label == f"+{9 - len(shown)}" and not chips[-1].on                                      # "+N" for the rest
-        right = chips[-1].region
-        assert chips[0].region.x >= pg.PAGE_X - 1 and right.x + right.w <= pg.POP_W - pg.PAGE_X + 1              # all of it fits the row
-    first = pg.server_chips(rows, "server-0")
-    seen, current = {"server-0"}, "server-0"
-    for _ in range(9):                                                                                            # tapping "+N" walks through every server
-        current = pg.server_chips(rows, current)[-1].region.arg
-        seen.add(current)
-    assert seen == {r.name for r in rows} and first[-1].region.arg == "server-1"
-    assert pg.chip_text("a-very-long-server-name") == "a-very-lo..." and pg.chip_text("main") == "main"
+    def shown(top):
+        blocks = pg.worlds_page(s, None, None, top)
+        return [b.label for b in blocks if b.kind == "world"], [(b.label, b.arg) for b in blocks if b.kind == "more"]
+    assert shown(0) == ([f"w{n:02d}" for n in range(7)], [("5 more below", "1")])
+    assert shown(99) == ([f"w{n:02d}" for n in range(5, 12)], [("5 more above", "-1")])         # kept inside the list
+    assert pg.world_top(12, -4) == 0 and pg.world_top(3, 2) == 0
+    assert pg.layout(pg.worlds_page(s, None, None, 2), height=pg.LIST_H)[1] <= pg.LIST_H
 
 
 # ---------- the server settings editor ----------
 def editor(sub, r=None, **kw):
-    return pg.build_page("server", snap(r or row(**kw)), "main", sub=sub)
+    return pg.build_page("settings", snap(r or row(**kw)), "main", sub=sub)
 
 
 def rows_of(blocks):
@@ -513,23 +575,23 @@ def test_the_editor_has_tabs_and_a_row_per_setting_with_the_value_a_tap_would_se
     assert blocks[0].kind == "tabs" and [(b.label, b.arg, b.primary) for b in blocks[0].buttons] == [
         ("Play", "play", True), ("World", "world", False), ("Access", "access", False), ("Auto", "auto", False)]
     by = rows_of(blocks)
-    assert list(by) == ["Difficulty", "Game mode", "PvP", "Allow flight", "Hardcore"]
+    assert list(by) == ["Difficulty", "Game mode", "Players can fight", "Allow flight", "Hardcore"]
     prev, nxt = by["Difficulty"].buttons                                                                          # peaceful easy normal hard
     assert (prev.arg, nxt.arg) == (pg.set_arg("main", "difficulty", "easy"), pg.set_arg("main", "difficulty", "hard"))
     assert (by["Difficulty"].value, by["Difficulty"].kind) == ("normal", "stepper")
-    pvp, flight = by["PvP"], by["Allow flight"]
+    pvp, flight = by["Players can fight"], by["Allow flight"]
     assert (pvp.value, pvp.action, pvp.tag) == ("on", "set", "main\tpvp\tfalse")                                  # on now: a tap turns it off
     assert (flight.value, flight.tag) == ("off", "main\tallow-flight\ttrue")
     wrap = editor("play", row(state="stopped", players=[], settings={**SETTINGS, "difficulty": "hard"}))
     assert rows_of(wrap)["Difficulty"].buttons[1].arg == pg.set_arg("main", "difficulty", "peaceful")              # the choices wrap round
-    assert [b.kind for b in blocks][-1] == "hint" and "when it starts" in blocks[-1].label
+    assert [b.kind for b in blocks][-1] == "hint" and "when the world starts" in blocks[-1].label
 
 
 def test_whole_number_settings_step_and_stop_at_their_limits():
     by = rows_of(editor("world", state="stopped", players=[]))
     minus, plus = by["View distance"].buttons
     assert (minus.arg, plus.arg) == (pg.set_arg("main", "view-distance", 7), pg.set_arg("main", "view-distance", 9))
-    assert minus.enabled and plus.enabled and by["Idle kick (min)"].buttons[1].arg == pg.set_arg("main", "player-idle-timeout", 5)
+    assert minus.enabled and plus.enabled and by["Kick if idle (minutes)"].buttons[1].arg == pg.set_arg("main", "player-idle-timeout", 5)
     low = rows_of(editor("world", row(state="stopped", players=[], settings={**SETTINGS, "view-distance": "2", "max-players": "32"})))
     assert not low["View distance"].buttons[0].enabled and low["View distance"].buttons[1].enabled
     high = rows_of(editor("world", row(state="stopped", players=[], settings={**SETTINGS, "view-distance": "32"})))
@@ -544,24 +606,24 @@ def test_whole_number_settings_step_and_stop_at_their_limits():
 
 def test_settings_that_need_a_restart_say_so_only_while_the_server_runs():
     running = rows_of(editor("world"))
-    assert "View distance *" in running and "Max players *" in running and "Idle kick (min)" in running      # the last has a live command
+    assert "View distance *" in running and "Max players *" in running and "Kick if idle (minutes)" in running      # the last has a live command
     button = editor("world")[-1].buttons[0]                                            # ... and the footnote is a button that restarts it
     assert (editor("world")[-1].kind, button.label, button.action, button.arg, button.enabled) == (
         "buttons", "Restart to apply * changes", "restart", "main", True)
     assert not editor("world", busy="backing up")[-1].buttons[0].enabled and not editor("world", countdown="stop")[-1].buttons[0].enabled
-    assert editor("access")[-1].kind == "hint" and "Applied now" in editor("access")[-1].label    # nothing starred there: no button
+    assert editor("access")[-1].kind == "hint" and "at once" in editor("access")[-1].label    # nothing starred there: no button
     by = rows_of(editor("play"))
     assert "Difficulty" in by and "Difficulty *" not in by and "Game mode" in by      # these two can be applied at once
-    assert "Max RAM (GB) *" in rows_of(editor("auto")) and "Garbage collector *" in rows_of(editor("auto"))
+    assert "Max memory (GB) *" in rows_of(editor("auto")) and "Memory cleanup *" in rows_of(editor("auto"))
     assert "Restart after a crash" in rows_of(editor("auto"))                         # saved at once, no star
     stopped = editor("world", state="stopped", players=[])
-    assert not any(b.label.endswith(" *") for b in stopped if b.kind != "hint") and "when it starts" in stopped[-1].label
+    assert not any(b.label.endswith(" *") for b in stopped if b.kind != "hint") and "when the world starts" in stopped[-1].label
 
 
 def test_what_could_lock_players_out_is_shown_but_never_editable():
     access = rows_of(editor("access", state="stopped", players=[]))
-    assert access["Paid accounts only"].kind == "kv" and access["Paid accounts only"].value == "false"
-    assert access["Message (MOTD)"].kind == "kv" and access["Whitelist"].kind == "toggle"
+    assert access["Paid accounts only"].kind == "kv" and access["Paid accounts only"].value == "No"
+    assert access["Server list message"].kind == "kv" and access["Whitelist"].kind == "toggle"
     assert "online-mode" not in pg.EDITABLE_KEYS and "motd" not in pg.EDITABLE_KEYS
     assert {"difficulty", "view-distance", "white-list", "ram_gb", "autobackup"} <= pg.EDITABLE_KEYS
     assert not {"server-port", "runtime", "online-mode", "enforce-whitelist"} & pg.EDITABLE_KEYS               # and nothing destructive
@@ -576,8 +638,8 @@ def test_a_setting_the_version_does_not_have_is_left_out_and_an_empty_editor_exp
     partial = row(state="stopped", players=[], settings={"difficulty": "easy"})
     assert list(rows_of(editor("play", partial))) == ["Difficulty"]
     blank = editor("world", row(state="stopped", players=[], settings={}))
-    assert [b.kind for b in blank] == ["tabs", "note"] and blank[1].label == "Start the server once"
-    assert pg.build_page("server", snap(), None)[0].label == "No servers yet"
+    assert [b.kind for b in blank] == ["tabs", "note"] and blank[1].label == "Start the world once"
+    assert pg.build_page("settings", snap(), None)[0].label == "No worlds yet"
     assert editor("nonsense", state="stopped", players=[])[0].buttons[0].primary                                # an unknown tab opens the first
 
 
@@ -605,7 +667,7 @@ def test_buttons_sit_at_the_bottom_and_a_disabled_one_swallows_the_click():
     assert abs(backup.x + backup.w - pg.PAGE_W) < 0.01 and all(r.y == last.y + pg.BUTTON_TOP for r in last.regions)
     assert pg.hit(placed, stop.x + 5, stop.y + 5) == stop
     assert pg.hit(placed, stop.x + stop.w + 2, stop.y + 5) is None                       # the gap between buttons
-    join = next(p for p in placed if p.block.label == "Join")
+    join = next(p for p in placed if p.block.label == "Address")
     assert pg.hit(placed, 10, join.y + 5) == pg.Region(0, join.y, pg.PAGE_W, join.h, "copy", f"{LAN}:25565")
     assert pg.hit(placed, 10, 1) is None
     placed, _ = pg.layout(pg.build_page("overview", snap(row(busy="backing up")), "main"))
@@ -670,7 +732,7 @@ def test_the_collector_reads_every_server_and_what_the_popover_needs(make_server
     a, b = got.row("pytest-a"), got.row("pytest-b")
     assert (a.state, a.players, a.ops, a.max_players, a.port, a.label) == ("running", ["Steve"], ["Steve"], 20, 25565, "26.3 Fabric")
     assert got.prefs == menubar.prefs()
-    assert a.whitelist == "on | 2 players" and a.backups == 1 and a.last_backup is not None and a.last_backup < 60
+    assert a.whitelist == "on, 2 players" and a.backups == 1 and a.last_backup is not None and a.last_backup < 60
     assert b.state == "stopped" and b.ops == [] and b.last_backup is None
     assert a.addresses == [("This Mac", "localhost:25565"), ("Wi-Fi", f"{LAN}:25565")]
     assert got.system.cpu_percent == 12.0 and got.agent == "ok" and got.net == {"vpn_on": False}
@@ -1038,6 +1100,7 @@ def test_mc_menubar_is_happy_with_only_the_vpn_running(make_server, monkeypatch,
     monkeypatch.setattr(menubar.time, "sleep", lambda s: None)
     monkeypatch.setattr(menubar, "running_pid", lambda: None)
     monkeypatch.setattr(menubar, "vpn_running", lambda: False)
+    core.save_setting("menubar_stay", False)
     menubar.start()
     assert started == [] and "No server or VPN is on" in capsys.readouterr().out            # neither: it explains instead of flashing by
     monkeypatch.setattr(menubar, "vpn_running", lambda: True)
@@ -1264,9 +1327,9 @@ class Base(Rec):
 def cocoa(monkeypatch):
     classes = {"NSAlert", "NSAppearance", "NSBitmapImageRep", "NSWindow", "NSApplication", "NSAttributedString", "NSBezierPath", "NSButton", "NSColor", "NSCursor", "NSEvent", "NSFont", "NSImage",
                "NSImageSymbolConfiguration", "NSMenu", "NSMenuItem", "NSMutableParagraphStyle", "NSPopUpButton", "NSPopover",
-               "NSSegmentedControl", "NSStatusBar", "NSViewController"}
+               "NSSegmentedControl", "NSStatusBar", "NSTextField", "NSTrackingArea", "NSViewController"}
     def appkit_name(name):
-        if name == "NSView":
+        if name in ("NSView", "NSAccessibilityElement"):
             return Base
         if name in classes:
             return Rec()
@@ -1297,19 +1360,60 @@ def cocoa(monkeypatch):
     sys.modules.pop("mcctl.menubar_mac", None)
 
 
+class Idle:
+    """A poller that never polls."""
+    open = hurry = False
+
+    def __init__(self, *a):
+        pass
+
+    def start(self):
+        pass
+
+    def wake(self):
+        Rec.calls.append(("woken", ()))
+
+    def halt(self):
+        Rec.calls.append(("halted", ()))
+
+
+def controller(cocoa, monkeypatch, *rows, **kw):
+    """A set-up controller showing these worlds, whose buttons only write down what was asked."""
+    monkeypatch.setattr(cocoa, "Poller", Idle)
+    monkeypatch.setattr(menubar, "Collector", lambda: None)
+    ran, answers = [], []
+
+    def run_async(action, arg="", how="now", done=None):
+        ran.append((action, arg, how))
+        answers.append(done)
+    monkeypatch.setattr(menubar, "run_async", run_async)
+    ctl = cocoa.McController.alloc().init()
+    ctl.setup(None, False)
+    ctl.show_popover()
+    ctl.deliver(snap(*rows, **kw))
+    ctl.ran, ctl.answers = ran, answers
+    return ctl
+
+
+def click(ctl, action, arg=None):
+    """Click the first region that does this, wherever it is showing."""
+    for view in (ctl.header, ctl.pageview, ctl.footer):
+        for r in view.regions():
+            if r.action == action and (arg is None or r.arg == arg):
+                return ctl.clicked(r)
+    raise AssertionError(f"nothing showing does {action} {arg or ''}")
+
+
+def page_words(ctl):
+    return [b.label for p in ctl.pageview.placed for b in p.block.buttons]
+
+
+def messages(ctl):
+    return [(p.block.label, p.block.level) for p in ctl.pageview.placed if p.block.kind == "message"]
+
+
 def test_the_cocoa_layer_follows_the_snapshot_and_routes_clicks(cocoa, monkeypatch):
-    class Quiet:
-        open = False
-
-        def __init__(self, *a):
-            pass
-
-        def start(self):
-            pass
-
-        def wake(self):
-            Rec.calls.append(("woken", ()))
-    monkeypatch.setattr(cocoa, "Poller", Quiet)
+    monkeypatch.setattr(cocoa, "Poller", Idle)
     monkeypatch.setattr(menubar, "Collector", lambda: None)
     ran, copied = [], []
     monkeypatch.setattr(menubar, "run_async", lambda action, arg="", how="now", done=None: ran.append((action, arg, how)))
@@ -1323,67 +1427,76 @@ def test_the_cocoa_layer_follows_the_snapshot_and_routes_clicks(cocoa, monkeypat
     names = [n for n, _ in Rec.calls]
     assert ("setToolTip_", ("Minecraft Local: main online | 2 players",)) in Rec.calls
     assert "setAttributedTitle_" in names and "setImage_" in names                                 # the "2" and a green dot
-    assert ctl.header.headline == "main online | 2 players" and ctl.header.lv == "good"
-    assert ctl.header.status is None and ctl.header.chips == () and ctl.geo == pg.FRAME            # one server: the headline says it all, no chip row
-    kinds = [p.block.kind for p in ctl.pageview.placed]
-    assert kinds[0] == "hero" and kinds[-1] == "buttons"
+    ctl.show_popover()
+    assert (ctl.header.world, ctl.header.word, ctl.header.lv) == ("main", "Online", "good")
+    assert [p.block.kind for p in ctl.pageview.placed][0] == "hero" and ctl.pageview.placed[-1].block.kind == "buttons"
     Rec.calls.clear()
     ctl.deliver(snap(row()))
     assert "setImage_" not in [n for n, _ in Rec.calls]                                            # unchanged icon is not redrawn
     ctl.deliver(snap(row(state="crashed", players=[])))
     assert ctl.last_icon == ("bad", "")
 
-    ctl.page = "network"
-    ctl.deliver(snap(row(), net=dict(FULL_NET)))
-    assert any(p.block.label == "Forwarded port" for p in ctl.pageview.placed)
-    ctl.snap = snap(row(), row("modded", state="stopped", players=[]))
+    two = (row(), row("modded", state="stopped", players=[]))
+    ctl.snap = snap(*two, net=dict(FULL_NET))
+    ctl.show_popover()
+    click(ctl, "page", "more")
+    click(ctl, "sub", "internet")
+    assert ctl.page == "more" and any(p.block.label == "Forwarded port" for p in ctl.pageview.placed)
     Rec.calls.clear()
-    ctl.show_popover()                                                                              # opened with two servers: room for the chip row
-    assert ctl.geo == pg.FRAME_MULTI and ctl.header.geo == pg.FRAME_MULTI
-    assert ("setContentSize_", ((pg.POP_W, pg.FRAME_MULTI.height),)) in Rec.calls and any(n == "setFrame_" for n, _ in Rec.calls)
-    assert [(c.label, c.on) for c in ctl.header.chips] == [("main", True), ("modded", False)] and ctl.header.status == ("Online", "good")
-    ctl.clicked(pg.Region(0, 0, 10, 10, "server", "modded"))                                       # a chip: the pages follow the server
-    assert ctl.server == "modded" and [(c.label, c.on) for c in ctl.header.chips] == [("main", False), ("modded", True)]
-    assert ctl.header.status == ("Stopped", "off") and ctl.footer.server == "modded"
-    ctl.clicked(pg.Region(0, 0, 10, 10, "server", "main"))
-    ctl.clicked(pg.Region(0, 0, 10, 10, "page", "players"))                                        # a slot of the hotbar
-    assert ctl.page == "players" and ctl.header.page == "players" and ctl.footer.server == "main"
-    ctl.clicked(pg.Region(0, 0, 10, 10, "page", "server"))                                         # the settings editor
+    click(ctl, "worlds")                                                                           # the picker opens the list
+    assert ctl.list_open and [p.block.label for p in ctl.pageview.placed if p.block.kind == "world"] == ["main", "modded"]
+    assert [r.action for r in ctl.header.regions()] == ["worlds"]
+    assert ("setFrame_", ((pg.PAGE_X, pg.LIST_Y, pg.PAGE_W, pg.LIST_H),)) in Rec.calls
+    Rec.calls.clear()
+    click(ctl, "world", "modded")                                                                  # choosing one closes it
+    assert ctl.server == "modded" and not ctl.list_open and ctl.header.world == "modded" and ctl.footer.server == "modded"
+    assert ("setFrame_", ((pg.PAGE_X, pg.PAGE_Y, pg.PAGE_W, pg.PAGE_H),)) in Rec.calls
+    click(ctl, "page", "players")
+    assert ctl.page == "players"
+    click(ctl, "page", "settings")
     assert ctl.pageview.placed[0].block.kind == "tabs"
-    ctl.clicked(pg.Region(0, 0, 10, 10, "sub", "world"))
-    assert ctl.sub == "world" and any(p.block.label.startswith("View distance") for p in ctl.pageview.placed)
-    ctl.snap.row("main").settings["view-distance"] = "8"
-    ctl.clicked(pg.Region(0, 0, 10, 10, "set", pg.set_arg("main", "view-distance", "9")))         # a stepper: shown at once, saved off-thread
+    click(ctl, "worlds")
+    click(ctl, "world", "main")
+    click(ctl, "sub", "world")
+    assert ctl.sub == "world" and ctl.more == "internet"                                           # each tab remembers its own
+    click(ctl, "set", pg.set_arg("main", "view-distance", 9))                                      # a stepper: shown at once, saved off-thread
     assert ctl.snap.row("main").settings["view-distance"] == "9" and ran[-1] == ("set", "main\tview-distance\t9", "now")
     assert any(p.block.label.startswith("View distance") and p.block.value == "9" for p in ctl.pageview.placed)
-    ctl.clicked(pg.Region(0, 0, 10, 10, "invite", "main"))
+    click(ctl, "page", "players")
+    click(ctl, "invite", "main")
     assert ran[-1] == ("invite", "main", "now")
     ran.clear()
-    ctl.clicked(pg.Region(0, 0, 10, 10, "page", "settings"))
-    assert [b.block.tag for b in ctl.pageview.placed if b.block.kind == "toggle"] == ["menubar_count", "menubar", "cats"]
-    ctl.clicked(pg.Region(0, 0, 10, 10, "toggle", "cats"))                                         # a toggle switch
+    click(ctl, "page", "more")
+    click(ctl, "sub", "menubar")
+    assert [b.block.tag for b in ctl.pageview.placed if b.block.kind == "toggle"] == ["menubar_count", "menubar", "menubar_stay", "cats"]
+    click(ctl, "toggle", "cats")                                                                   # a toggle switch
     assert core.setting("cats") is False and ctl.snap.prefs["cats"] is False and ctl.luck is None
-    assert [b.block.value for b in ctl.pageview.placed if b.block.kind == "toggle"] == ["on", "on", "off"]
-    ctl.clicked(pg.Region(0, 0, 10, 10, "toggle", "menubar_count"))
-    assert ctl.last_icon == (pg.level(ctl.snap), "")                                                # the number beside the icon is gone
+    assert [b.block.value for b in ctl.pageview.placed if b.block.kind == "toggle"] == ["on", "on", "on", "off"]
+    click(ctl, "toggle", "menubar_count")
+    assert ctl.last_icon[1] == ""                                                                  # the number beside the icon is gone
     left = []
     ctl.quit = lambda: left.append(True)
-    ctl.clicked(pg.Region(0, 0, 10, 10, "quit"))
+    click(ctl, "quit")
     assert left == [True]
 
+    ctl.pending.clear()
+    ran.clear()
     ctl.snap = snap(row())
-    ctl.clicked(pg.Region(0, 0, 10, 10, "copy", "203.0.113.2:49333"))
-    assert copied == ["203.0.113.2:49333"] and ctl.pageview.flash == "203.0.113.2:49333" and cocoa.later[-1][0] == 1.2
+    ctl.page = "overview"
+    ctl.render_popover()
+    click(ctl, "copy")
+    assert copied == [f"{LAN}:25565"] and ctl.pageview.flash == f"{LAN}:25565" and cocoa.later[-1][0] == 1.2
     ctl.ask = lambda warning: "warn"
-    ctl.clicked(pg.Region(0, 0, 10, 10, "stop", "main"))
-    ctl.clicked(pg.Region(0, 0, 10, 10, "backup", "main"))
-    assert ran == [("stop", "main", "warn"), ("backup", "main", "now")]
+    click(ctl, "stop", "main")
+    assert ran == [("stop", "main", "warn")]
+    ctl.pending.clear()
+    ctl.render_popover()
     ctl.ask = lambda warning: None                                                                # cancelled in the dialog
-    ctl.clicked(pg.Region(0, 0, 10, 10, "restart", "main"))
-    assert len(ran) == 2
+    click(ctl, "restart", "main")
+    assert len(ran) == 1 and not ctl.pending
     monkeypatch.delenv("MC_NO_CAT", raising=False)
     ctl.show_popover()
-    assert ctl.luck is None                                                                       # Cats were switched off on the Settings page above
+    assert ctl.luck is None                                                                       # Cats were switched off above
     core.save_setting("cats", True)
     ctl.show_popover()
     assert 0.0 <= ctl.luck < 1.0 and ctl.poller.open                                              # a fresh roll each time it opens
@@ -1479,10 +1592,10 @@ def test_the_preview_draws_the_icon_and_every_page_light_and_dark(cocoa, tmp_pat
     Rec.calls.clear()
     files = cocoa.preview(str(tmp_path), snap(row(), row("modded", state="stopped", players=[])))
     names = sorted(pathlib.Path(f).name for f in files)
-    pages = [f"{page}-{look}.png" for page in pg.PAGES if page != "server" for look in ("light", "dark")]
-    editor = [f"server-{sub}-{look}.png" for sub in pg.SERVER_SUBS for look in ("light", "dark")]
+    views = ["overview", "players", "worlds", *(f"settings-{s}" for s in pg.SERVER_SUBS), *(f"more-{s}" for s in pg.MORE_SUBS)]
+    pages = [f"{view}-{look}.png" for view in views for look in ("light", "dark")]
     icons = [f"icon-{size}-{level}.png" for size in (18, 36, 128) for level in ("good", "bad")]
-    assert names == sorted(pages + editor + icons) and len(files) == 26
+    assert names == sorted(pages + icons) and len(files) == 30
     written = [args[0] for name, args in Rec.calls if name == "writeToFile_atomically_"]
     assert sorted(written) == sorted(files) and all(f.startswith(str(tmp_path)) for f in files)   # every picture was really handed to AppKit
     assert len([1 for name, _ in Rec.calls if name == "setAppearance_"]) == 2                       # light, then dark
@@ -1542,11 +1655,13 @@ def test_the_cocoa_module_only_asks_for_colours_and_marks_that_exist(cocoa):
     assert cocoa.level_color("") is not None                                                       # the XP-bar green
     for view in (cocoa.McHeader, cocoa.McPage, cocoa.McFooter):
         assert issubclass(view, cocoa.McClickable)                                                 # one click rule for all three
-    assert [r.action for r in cocoa.McHeader().regions()] == ["page"] * 7                           # and a chip per server once there are some
+    header = cocoa.McHeader()
+    header.listed = pg.header_regions(snap(row()), "overview")
+    assert [r.action for r in header.regions()] == ["worlds", "page", "page", "page", "page"]
     assert [r.action for r in cocoa.McFooter().regions()] == ["dashboard", "quit"]
     page = cocoa.McPage()
     page.placed, _ = pg.layout(pg.build_page("overview", snap(row()), "main"))
-    assert {r.action for r in page.regions()} == {"copy", "stop", "restart", "backup"}
+    assert {r.action for r in page.regions()} == {"page", "copy", "stop", "restart", "backup"}
 
 
 # ---------- staying up ----------
@@ -1607,14 +1722,28 @@ def test_the_poller_keeps_going_whatever_one_pass_throws(cocoa, monkeypatch, cap
     assert capsys.readouterr().out.count("menubar problem: deliver failed") == 0, "the same trouble is logged once, not every 15 seconds"
 
 
-def test_the_poller_ends_only_when_the_icon_should_leave(cocoa, monkeypatch):
+def leaving(prefs=None):
+    class Nothing:
+        def snapshot(self):
+            s = snap(row(state="stopped", players=[]))
+            s.prefs.update(prefs or {})
+            return s
+    return Nothing()
+
+
+def test_the_icon_stays_by_default_and_leaves_only_when_switched_off(cocoa, monkeypatch):
+    monkeypatch.setattr(agent, "code_stamp", lambda: 1.0)
+    keep = cocoa.Poller(Owner(), leaving(), False)
+    assert keep.step(now=keep.started + 10_000) is True                                       # nothing runs: still there to start one
     owner = Owner()
-    poller = cocoa.Poller(owner, Gone(), False)
-    monkeypatch.setattr(agent, "code_stamp", lambda: poller.stamp)
+    poller = cocoa.Poller(owner, leaving({"menubar_stay": False}), False)
     assert poller.step(now=poller.started + 5) is True and owner.got == ["snapshot"]          # nothing is up, but it only just appeared
     assert poller.step(now=poller.started + menubar.FIRST_GRACE + 1) is False and owner.got[-1] == "quit"
-    stay = cocoa.Poller(Owner(), Gone(), True)
+    stay = cocoa.Poller(Owner(), leaving({"menubar_stay": False}), True)
     assert stay.step(now=stay.started + 10_000) is True                                       # `mc menubar --stay` never leaves
+    keep.collector = leaving({"menubar_stay": False})                                         # switched off while it is up:
+    assert keep.step(now=keep.started + 10_001) is True                                       # ... the usual 20 seconds start now
+    assert keep.step(now=keep.started + 10_000 + menubar.LINGER + 1) is False
 
 
 def test_the_icon_restarts_into_new_code_only_when_it_has_settled_and_imports(cocoa, monkeypatch, capsys):
@@ -1652,7 +1781,7 @@ def test_checking_that_new_code_imports(monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake(done([], 0, "", "")))
     assert menubar.import_problem() is None
     args, kw = run[0]
-    assert args[-1] == "import mcctl.menubar_mac" and kw["cwd"] == core.ROOT and kw["env"]["PYTHONPATH"] == str(core.ROOT)
+    assert args[-1] == "import mcctl.cli, mcctl.menubar_mac" and kw["cwd"] == core.ROOT and kw["env"]["PYTHONPATH"] == str(core.ROOT)
     monkeypatch.setattr(subprocess, "run", fake(done([], 1, "", "Traceback (most recent call last):\n  File \"x\"\nSyntaxError: invalid syntax\n")))
     assert menubar.import_problem() == "SyntaxError: invalid syntax"                           # the last line says what is wrong
     monkeypatch.setattr(subprocess, "run", fake(subprocess.TimeoutExpired("python", 30)))
@@ -1759,6 +1888,7 @@ def test_the_agent_leaves_an_icon_alone_that_left_on_purpose_or_has_nothing_to_s
     _dead_icon(now, beat_age=5)                                                                  # just now: a restart into new code is under way
     assert menubar.supervise(now) is None
     _dead_icon(now)
+    core.save_setting("menubar_stay", False)
     _server_up(monkeypatch, up=False)                                                            # it died, but nothing is running: nothing to show
     assert menubar.supervise(now) is None and menubar.read_state()["state"] == "exited"
     lock = menubar.acquire()
@@ -1823,28 +1953,13 @@ def test_stopping_the_icon_says_so_in_the_state_file(monkeypatch):
     assert menubar.stop() is False and menubar.read_state()["state"] == "exited"                # even with nothing to stop: it was the user's call
 
 
-def test_the_popover_is_laid_out_when_it_opens_and_never_resizes_under_the_pointer(cocoa, monkeypatch):
-    monkeypatch.setattr(cocoa, "Poller", type("P", (), {"__init__": lambda self, *a: None, "start": lambda self: None,
-                                                        "wake": lambda self: None, "open": False}))
-    monkeypatch.setattr(menubar, "Collector", lambda: None)
-    ctl = cocoa.McController.alloc().init()
-    ctl.setup(None, False)
-    ctl.snap = snap(row())
-    ctl.show_popover()
-    assert ctl.geo == pg.FRAME and ctl.pageview.placed                                              # one server: the short layout
+def test_the_popover_is_one_size_and_nothing_moves_when_a_world_appears(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row())
     Rec.calls.clear()
-    ctl.deliver(snap(row(), row("modded", state="stopped", players=[])))                           # a second server appears while it is open
-    assert ctl.geo == pg.FRAME and ctl.header.chips == () and not any(n in ("setContentSize_", "setFrame_") for n, _ in Rec.calls)
-    ctl.show_popover()                                                                              # reopened: now it has room for the chips
-    assert ctl.geo == pg.FRAME_MULTI and len(ctl.header.chips) == 2
-    ctl.snap = snap(row())
-    Rec.calls.clear()
+    ctl.deliver(snap(row(), row("modded", state="stopped", players=[])))                           # a second world appears while it is open
     ctl.show_popover()
-    assert ctl.geo == pg.FRAME and ("setContentSize_", ((pg.POP_W, pg.FRAME.height),)) in Rec.calls   # and back to the short one
-    Rec.calls.clear()
-    ctl.show_popover()
-    assert not any(n in ("setContentSize_", "setFrame_") for n, _ in Rec.calls), "same layout: nothing is resized"
-    assert cocoa.McHeader.geo == pg.FRAME and "frame" not in vars(cocoa.McHeader), "never shadow NSView.frame"
+    assert not any(n in ("setContentSize_", "setFrame_", "setFrameSize_") for n, _ in Rec.calls)
+    assert "frame" not in vars(cocoa.McHeader), "never shadow NSView.frame"
 
 
 def test_status_says_when_the_icon_died_and_whether_the_agent_brought_it_back(capsys):
@@ -1853,7 +1968,7 @@ def test_status_says_when_the_icon_died_and_whether_the_agent_brought_it_back(ca
     _dead_icon(now)
     assert menubar.status() is False
     out = capsys.readouterr().out
-    assert "did not leave on purpose" in out and "starts it again within a minute while a server" in out
+    assert "did not leave on purpose" in out and "starts it again within a minute, if it stays" in out
     menubar.mark("exited")
     menubar.status()
     assert "did not leave on purpose" not in capsys.readouterr().out                                        # a goodbye is not a crash
@@ -1897,3 +2012,360 @@ def test_the_poller_thread_really_runs_and_stops_when_told_to(cocoa, monkeypatch
     poller.halt()
     poller.join(5)
     assert not poller.is_alive()
+
+
+# ---------- what a click does next: at once, then a tick or the reason ----------
+def test_a_click_says_what_it_is_doing_at_once_then_shows_a_tick(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row(state="stopped", players=[]))
+    cocoa.later.clear()
+    click(ctl, "start", "main")
+    assert page_words(ctl) == ["Starting..."] and ctl.header.word == "Starting..." and ctl.header.lv == "busy"
+    assert ctl.ran == [("start", "main", "now")] and ctl.poller.hurry                              # ... and it looks every second
+    assert not any(r.action for r in ctl.pageview.regions() if r.action == "start")                # no second start by a double click
+    ctl.deliver(snap(row(state="starting", players=[])))
+    assert page_words(ctl) == ["Starting...", "Stop"]                                              # launched: it can still be stopped
+    ctl.answers[-1]("'main' is up.")                                                               # the call returns
+    ctl.deliver(snap(row()))
+    assert messages(ctl) == [("Started", "good")] and page_words(ctl) == ["Stop", "Restart", "Back up"] and not ctl.poller.hurry
+    later = cocoa.time.monotonic() + pg.TICK_SECONDS + 1
+    monkeypatch.setattr(cocoa.time, "monotonic", lambda: later)
+    ctl.deliver(snap(row()))
+    assert messages(ctl) == [] and ctl.pending == {}                                               # the tick has had its say
+
+
+def test_a_failure_shows_the_reason_in_the_menu_until_it_is_clicked_away(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row(state="stopped", players=[]), row("modded", state="stopped", players=[]))
+    click(ctl, "start", "main")
+    ctl.answers[-1](menubar.Failed("Port 25565 is already used by another program."))
+    assert messages(ctl) == [("Couldn't start: Port 25565 is already used by another program.", "bad")]
+    assert page_words(ctl) == ["Start", "Back up"]
+    ctl.show_popover()                                                                             # still there on the next look
+    assert messages(ctl)
+    click(ctl, "worlds")
+    assert next(p.block for p in ctl.pageview.placed if p.block.label == "main").value.startswith("Couldn't start")
+    click(ctl, "world", "main")
+    click(ctl, "dismiss")
+    assert messages(ctl) == [] and ctl.pending == {}
+
+
+def test_a_world_can_be_started_from_the_list_and_a_late_answer_is_ignored(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row(state="stopped", players=[]), row("modded", state="stopped", players=[]))
+    click(ctl, "worlds")
+    click(ctl, "start", "modded")
+    words = {p.block.label: (p.block.value, p.block.buttons[0].label) for p in ctl.pageview.placed if p.block.kind == "world"}
+    assert words == {"main": ("Stopped", "Start"), "modded": ("Starting...", "Starting...")} and ctl.list_open
+    ctl.ask = lambda warning: "now"
+    ctl.deliver(snap(row(state="stopped", players=[]), row("modded", state="starting", players=[])))
+    click(ctl, "stop", "modded")                                                                   # changed my mind
+    assert ctl.pending["modded"].action == "stop"
+    ctl.answers[0](menubar.Failed("it was stopped"))                                               # the start's answer arrives late
+    assert ctl.pending["modded"].action == "stop" and ctl.pending["modded"].phase == "working"
+    ctl.answers[1]("stopped")
+    ctl.deliver(snap(row(state="stopped", players=[]), row("modded", state="stopped", players=[])))
+    assert ctl.pending["modded"].phase == "done" and ctl.pending["modded"].message == "Stopped"
+
+
+def test_copying_the_invite_never_takes_the_place_of_a_button_at_work(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row(state="stopped", players=[]))
+    click(ctl, "start", "main")
+    click(ctl, "page", "players")
+    click(ctl, "invite", "main")
+    assert ctl.pending["main"].action == "start" and ctl.ran[-1] == ("invite", "main", "now")
+
+
+def test_what_a_pending_button_becomes():
+    start = pg.Pending("main", "start", since=100.0)
+    stopped, starting, up = row(state="stopped", players=[]), row(state="starting", players=[]), row()
+    assert pg.settle(start, up, 101.0) == start                                                    # not back yet: keep saying Starting
+    back = pg.finish(start, "ok", False, "now", 110.0)
+    assert back.returned and back.phase == "working"
+    assert pg.settle(back, starting, 111.0).phase == "working" and pg.settle(back, stopped, 111.0).phase == "working"
+    done = pg.settle(back, up, 112.0)
+    assert (done.phase, done.message) == ("done", "Started") and pg.settle(done, up, 112.0 + pg.TICK_SECONDS) is None
+    assert pg.settle(back, row(state="crashed", players=[]), 111.0).phase == "failed"
+    gone = pg.settle(back, stopped, 110.0 + pg.START_GRACE + 1)
+    assert gone.phase == "failed" and "Open Dashboard" in gone.message
+    assert pg.settle(gone, stopped, 9999.0) == gone and pg.settle(gone, up, 9999.0) is None        # a failure stays, unless it came up
+    assert pg.settle(start, None, 101.0) is None                                                   # the world is gone
+    for action, word in (("stop", "Stopped"), ("backup", "Backup made"), ("cancel", "Cancelled")):
+        assert pg.finish(pg.Pending("main", action), "x", False, "now", 1.0).message == word
+    warned = pg.finish(pg.Pending("main", "stop"), "main will stop in 1 minute.", False, "warn", 1.0)
+    assert (warned.phase, warned.message) == ("done", "main will stop in 1 minute.")
+    assert pg.finish(pg.Pending("main", "set"), "main: pvp = false", False, "now", 1.0) is None
+    assert pg.finish(pg.Pending("main", "set"), "saved. Restart to apply.", False, "now", 1.0).phase == "done"
+
+
+def test_the_open_popover_looks_every_second_only_while_something_starts_or_stops(cocoa):
+    assert not pg.in_motion(snap(row())) and not pg.in_motion(snap(row(busy="backing up")))
+    for moving in (row(state="starting"), row(busy="stopping"), row(countdown="stop", countdown_left=5)):
+        assert pg.in_motion(snap(moving))
+    assert pg.in_motion(snap(row()), {"main": pg.Pending("main", "stop")})
+    assert not pg.in_motion(snap(row()), {"main": pg.Pending("main", "backup")})
+    assert not pg.in_motion(snap(row()), {"main": pg.Pending("main", "stop", phase="done")})
+    poller = cocoa.Poller(Owner(), Steady(), True)
+    assert poller.interval() == menubar.POLL_CLOSED
+    poller.hurry = True
+    assert poller.interval() == menubar.POLL_CLOSED                                              # closed costs what it did
+    poller.open = True
+    assert poller.interval() == menubar.POLL_BUSY == 1
+    poller.hurry = False
+    assert poller.interval() == menubar.POLL_OPEN
+
+
+def test_opening_the_popover_asks_for_everything_again():
+    c = menubar.Collector(FakeSampler())
+    c._slow_at = 50.0
+    c.refresh_soon()
+    assert c._slow_at is None
+
+
+# ---------- the keyboard, hover, tips and VoiceOver ----------
+def test_arrows_walk_the_regions_row_by_row():
+    s = snap(row())
+    head = list(pg.header_regions(s, "overview"))
+    placed, _ = pg.layout(pg.build_page("overview", s, "main"))
+    page = [pg.Region(r.x + pg.PAGE_X, r.y + pg.PAGE_Y, r.w, r.h, r.action, r.arg) for p in placed for r in p.regions]
+    everything = head + page
+    at = pg.move_focus(everything, None, "down")
+    assert at.action == "worlds" and pg.move_focus(everything, None, "up").action in ("stop", "restart", "backup")
+    at = pg.move_focus(everything, at, "down")
+    assert at.action == "page"
+    left = at
+    while pg.move_focus(everything, left, "left") != left:
+        left = pg.move_focus(everything, left, "left")
+    assert left.arg == "overview"
+    assert [pg.move_focus(everything, left, "right").arg, pg.move_focus(everything, left, "left").arg] == ["players", "overview"]
+    seen, at = [], left
+    for _ in range(len(everything)):
+        seen.append(at.action)
+        at = pg.move_focus(everything, at, "next")
+    assert at == left and set(seen) == {"worlds", "page", "copy", "stop", "restart", "backup"}     # Tab reaches everything, round
+    assert pg.move_focus(everything, head[0], "prev").action == "backup"
+    bottom = pg.move_focus(everything, None, "up")
+    assert pg.move_focus(everything, bottom, "down") == bottom                                     # nothing further down
+    assert pg.move_focus([pg.Region(0, 0, 30, 30, "")], None, "down") is None                      # disabled: stepped over
+
+
+def test_return_presses_and_esc_closes_the_list_first(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row(), row("modded", state="stopped", players=[]))
+    closed = []
+    ctl.close_popover = lambda: closed.append(True)
+    down, right, enter, space, esc = 125, 124, 36, 49, 53
+    assert ctl.key(down) and ctl.focused()[1].action == "worlds"
+    ctl.key(enter)
+    assert ctl.list_open
+    ctl.key(down), ctl.key(down)
+    assert (ctl.focused()[1].action, ctl.focused()[1].arg) == ("world", "modded")                  # past the picker, down the list
+    ctl.key(right)
+    assert (ctl.focused()[1].action, ctl.focused()[1].arg) == ("start", "modded")                  # and across to its button
+    ctl.key(esc)
+    assert not ctl.list_open and not closed                                                        # the list goes first
+    ctl.key(esc)
+    assert closed == [True]                                                                        # then the popover
+    ctl.focus = None
+    ctl.key(down), ctl.key(down), ctl.key(right)
+    tab = ctl.focused()[1]
+    assert tab.action == "page"
+    ctl.key(space)
+    assert ctl.page == tab.arg
+    assert ctl.key(12) is False                                                                    # any other key is not taken
+    assert ctl.focused_in("header") is not None and ctl.focused_in("footer") is None
+    ctl.drop_focus()                                                                               # the mouse takes over
+    assert ctl.focused() is None
+
+
+def test_hover_lights_a_region_and_shows_its_tip(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row())
+    stop = next(r for r in ctl.pageview.regions() if r.action == "stop")
+    Rec.calls.clear()
+    ctl.pageview.point_at(stop)
+    assert ctl.pageview.state_of(stop) == "hover" and ("setNeedsDisplay_", (True,)) in Rec.calls
+    ctl.pageview.pressed = stop
+    assert ctl.pageview.state_of(stop) == "down"
+    ctl.pageview.pressed = None
+    point = types.SimpleNamespace(x=stop.x + 3, y=stop.y + 3)
+    assert ctl.pageview.view_stringForToolTip_point_userData_(None, 1, point, None) == "Stop this world"
+    ctl.pageview.mouseExited_(None)
+    assert ctl.pageview.hover is None
+
+
+def test_voiceover_gets_an_element_for_every_region_and_can_press_it(cocoa, monkeypatch):
+    ctl = controller(cocoa, monkeypatch, row())
+    for view in (ctl.header, ctl.footer):
+        assert [e.mc_region for e in view.elements if e.mc_region] == list(view.regions())
+    pressable = [e.mc_region for e in ctl.pageview.elements if e.mc_region]
+    assert sorted((r.action, r.arg) for r in pressable) == sorted((r.action, r.arg) for r in ctl.pageview.regions())
+    assert len(ctl.pageview.elements) > len(pressable)                                             # the lines of text are read too
+    players = next(e for e in ctl.header.elements if e.mc_region and e.mc_region.arg == "players")
+    assert players.accessibilityPerformPress() is True and ctl.page == "players"
+    same = ctl.header.elements
+    ctl.deliver(snap(row()))
+    assert ctl.header.elements is same                                                             # unchanged: VoiceOver keeps its place
+
+
+# ---------- mc serv ----------
+def test_a_world_mc_serv_runs_says_so_and_is_stopped_there():
+    served = row(mcserve=True)
+    (button,) = pg.actions(served, portal="http://localhost:8080")
+    assert (button.label, button.action, button.arg, button.enabled) == ("Stop in mc serv", "portal", "http://localhost:8080", True)
+    assert not pg.actions(served)[0].enabled                                                       # its page is not answering
+    over = pg.build_page("overview", snap(served), "main")
+    assert labels(over)["Run by"].value == "mc serv" and any("not answering at localhost:8080" in b.label for b in over)
+    for sub in pg.SERVER_SUBS:                                                                     # its settings can only be looked at
+        blocks = pg.build_page("settings", snap(served, portal="http://localhost:8080"), "main", sub=sub)
+        assert not {"toggle", "stepper"} & set(kinds(blocks)) and blocks[-1].buttons[0].action == "portal", sub
+
+
+def test_the_collector_marks_the_worlds_mc_serv_runs(make_server, collector):
+    make_server("pytest-a")
+    got = collector(**{"pytest-a": running("pytest-a", managed_by="mcserve")}).snapshot()
+    assert got.row("pytest-a").mcserve and got.row("pytest-a").label == "26.3 Fabric"
+    assert got.portal == "" and got.portal_address == "http://localhost:8080"
+
+
+def test_only_an_address_on_this_mac_can_be_set_for_mc_serv():
+    assert menubar.clean_portal("localhost:8081") == "http://localhost:8081"
+    assert menubar.clean_portal(" https://127.0.0.1:9081/ ") == "https://127.0.0.1:9081"
+    assert menubar.clean_portal("http://[::1]:8080") == "http://[::1]:8080"
+    for bad in ("", None, "http://192.168.1.4:8080", "example.com", "file:///etc/hosts", "http://localhost:8080/x",
+                "http://me:pw@localhost:8080", "localhost:99999", "localhost:0", "http://localhost.example.com", "a b", "-g"):
+        assert menubar.clean_portal(bad) is None, bad
+    assert menubar.portal_address() == "http://localhost:8080"
+    assert menubar.set_portal_address("localhost:8081") == "http://localhost:8081" == menubar.portal_address()
+    with pytest.raises(Fail):
+        menubar.set_portal_address("example.com")
+    core.save_setting("mcserve_url", "http://example.com")                                          # edited by hand: not used
+    assert menubar.portal_address() == "http://localhost:8080"
+    assert "address: http://localhost:9000" in menubar.perform("address", "localhost:9000")
+
+
+def test_mc_serv_is_offered_only_when_its_page_answers():
+    class Handler(BaseHTTPRequestHandler):
+        reply = b'{"status": "ok"}'
+
+        def do_GET(self):
+            self.send_response(200 if self.path == "/api/healthz" else 404)
+            self.end_headers()
+            self.wfile.write(self.reply)
+
+        def log_message(self, *a):
+            pass
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://localhost:{server.server_address[1]}"
+    try:
+        assert REAL_PORTAL_ANSWERS(url) is True
+        Handler.reply = b"<html>some other program</html>"
+        assert REAL_PORTAL_ANSWERS(url) is False
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert REAL_PORTAL_ANSWERS(url) is False                                                       # nothing there
+
+
+def test_the_portal_button_opens_only_a_checked_address(monkeypatch):
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: ran.append(args))
+    assert menubar.perform("portal", "http://localhost:8080") == "" and ran == [["open", "http://localhost:8080"]]
+    assert isinstance(menubar.perform("portal", "file:///etc/hosts"), menubar.Failed) and len(ran) == 1
+
+
+# ---------- held on old code, and behind the notch ----------
+def test_on_hold_the_icon_neither_restarts_into_new_code_nor_leaves(cocoa, monkeypatch):
+    owner = Owner()
+    poller = cocoa.Poller(owner, leaving({"menubar_stay": False}), False)
+    changed = poller.stamp + 5
+    monkeypatch.setattr(agent, "code_stamp", lambda: changed)
+    monkeypatch.setattr(menubar, "import_problem", lambda: None)
+    core.save_setting("agent_hold", time.time())
+    for at in (100.0, 200.0, 10_000.0):
+        assert poller.step(now=poller.started + at) is True
+    assert set(owner.got) == {"snapshot"}                                                          # no reexec, no quit
+    core.save_setting("agent_hold", None)                                                          # `mc agent hold off`
+    poller.collector = Steady()
+    poller.step(now=20_000.0)
+    assert "reexec" not in owner.got                                                               # the quiet period starts over
+    poller.step(now=20_011.0)
+    assert owner.got.count("reexec") == 1
+
+
+def test_an_icon_knows_it_restarted_itself(monkeypatch):
+    monkeypatch.delenv(menubar.FRESH_ENV, raising=False)
+    assert menubar.restarted_itself() is False                                                     # never started
+    menubar.mark("running", pid=os.getpid())
+    assert menubar.restarted_itself() is True                                                      # the same process: it exec'd itself
+    menubar.mark("running", pid=4242)
+    assert menubar.restarted_itself() is False
+    menubar.mark("running", pid=os.getpid())
+    monkeypatch.setenv(menubar.FRESH_ENV, "1")
+    assert menubar.restarted_itself() is False and menubar.FRESH_ENV not in os.environ             # started afresh: not again
+
+
+def test_behind_the_notch_after_a_restart_it_starts_fresh_once(cocoa, monkeypatch, capsys):
+    started = []
+    monkeypatch.setattr(menubar, "start_fresh", lambda lock, stay: started.append(stay) or None)
+    ended = []
+    monkeypatch.setattr(cocoa, "NSApplication", types.SimpleNamespace(
+        sharedApplication=lambda: types.SimpleNamespace(terminate_=lambda x: ended.append(True))))
+    ctl = cocoa.McController.alloc().init()
+    ctl.item, ctl.poller, ctl.lock, ctl.stay = Rec(), Idle(), None, False
+    cocoa.DRAW.update(ok=1, failed=0)
+    ctl.behind_notch = lambda: True
+    cocoa.later.clear()
+    ctl.check_visible()
+    assert cocoa.later == []                                                                       # an ordinary start: nothing to do
+    ctl.restarted = True
+    ctl.check_visible()
+    assert [delay for delay, _ in cocoa.later] == [4.0]                                            # looks once more first
+    ctl.behind_notch = lambda: False
+    cocoa.later[0][1]()
+    assert started == [] and ended == []                                                           # it had only not been laid out yet
+    ctl.behind_notch = lambda: True
+    cocoa.later[0][1]()
+    assert started == [False] and ended == [True] and "starting fresh once" in capsys.readouterr().out
+
+
+def test_behind_the_notch_is_read_from_the_screen(cocoa):
+    def item(x, notch_width):
+        area = types.SimpleNamespace(origin=types.SimpleNamespace(x=956.0), size=types.SimpleNamespace(width=notch_width))
+        window = types.SimpleNamespace(frame=lambda: types.SimpleNamespace(origin=types.SimpleNamespace(x=x)),
+                                       screen=lambda: types.SimpleNamespace(auxiliaryTopRightArea=lambda: area))
+        return types.SimpleNamespace(button=lambda: types.SimpleNamespace(window=lambda: window))
+    ctl = cocoa.McController.alloc().init()
+    for x, width, behind in ((0.0, 772.0, True), (1034.0, 772.0, False), (0.0, 0.0, False)):
+        ctl.item = item(x, width)
+        assert ctl.behind_notch() is behind, (x, width)
+    ctl.item = types.SimpleNamespace(button=lambda: None)
+    assert ctl.behind_notch() is False
+
+
+def test_starting_fresh_hands_the_lock_to_a_new_process(monkeypatch):
+    monkeypatch.setattr(menubar, "LEAVING", False)
+    spawned = []
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: spawned.append((args, kw)))
+    menubar.LOG.parent.mkdir(exist_ok=True)
+    lock = menubar.acquire()
+    assert menubar.start_fresh(lock, True) is None and lock.closed and menubar.LEAVING
+    args, kw = spawned[0]
+    assert args[1:] == ["-m", "mcctl", "menubar", "run", "--stay"] and kw["start_new_session"]
+    assert kw["env"][menubar.FRESH_ENV] == "1"
+    menubar.LEAVING = False
+
+    def refuse(args, **kw):
+        raise OSError("no more processes")
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    lock = menubar.acquire()
+    again = menubar.start_fresh(lock, False)
+    assert again is not None and not again.closed and not menubar.LEAVING                          # it carries on
+    again.close()
+
+
+def test_the_crash_badge_is_a_shape_of_its_own_and_stays_inside_the_icon():
+    assert len(menuicon.CRASH_BADGE) == 3
+    edge = menuicon.BADGE_RING / 2
+    for x, y in menuicon.CRASH_BADGE:
+        assert edge <= x <= menuicon.SIZE - edge and edge <= y <= menuicon.SIZE - edge
+    assert menuicon.BADGE[2] >= 3.6                                                                # a bigger dot
+    ns = "{http://www.w3.org/2000/svg}"
+    bad, good = ET.fromstring(menuicon.svg("bad")), ET.fromstring(menuicon.svg("good"))
+    assert bad.find(f"{ns}circle") is None and len(bad.findall(f"{ns}rect")) == 2 and good.find(f"{ns}circle") is not None

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import psutil
 
-from . import alerts, backups, countdown, events, game, idle, metrics, moderation, platform, repair, servers, share, voice, vpn
+from . import alerts, backups, countdown, events, game, idle, metrics, moderation, platform, relay, repair, servers, share, voice, vpn
 from . import container as dk
 from .atomic import append_log, write_atomic, write_json_atomic
 from .core import ROOT, Busy, Fail, all_servers, die, info, ok, save_setting, session_names, setting, warn
@@ -196,6 +196,14 @@ def tick(state, first=False, now=None):
             log_change(f"updated local share: {changed}", "local IP address changed or broadcast needed", None)
     except Exception as e:
         log(f"share: unexpected {type(e).__name__}: {e}")
+    for s in current:                                   # Friends on my Wi-Fi: open only while the world runs (also under mcserve)
+        try:
+            said = relay.ensure(s)
+            if said:
+                log(f"{s.name}: {said}")
+                log_change(said, "the switch is per world and follows the world, the whitelist and the Wi-Fi address", s.name)
+        except Exception as e:
+            log(f"wifi {s.name}: unexpected {type(e).__name__}: {e}")
     try:
         from . import menubar                           # imported here: menubar itself imports this module
         revived = menubar.supervise()                   # the icon died without saying goodbye while a server runs: show it again
@@ -264,7 +272,7 @@ def reconcile(s, st, first, now):
             st["crash_seen"] = s.started_at()
             crashes.append(now)
             headline = servers.crash_summary(s)["headline"]
-            events.add(s.name, "crash", headline)
+            servers.record_crash(s, headline)
             notify(f"Minecraft '{s.name}' crashed", headline)
         st["crashes"] = crashes
         if inst.keep_alive:
@@ -298,7 +306,8 @@ def reconcile(s, st, first, now):
                 servers.start(s)
             except Fail as e:
                 log(f"{s.name}: keep-alive restart failed: {e}")
-                events.add(s.name, "alert", f"restart failed: {e}")
+                if not getattr(e, "recorded", False):
+                    events.add(s.name, "alert", f"restart failed: {e}")
         return
     if state == "running":
         st.pop("gave_up", None)
@@ -306,6 +315,9 @@ def reconcile(s, st, first, now):
         if started and now - started >= 30:
             from . import mods
             mods.mark_good(s)
+            if st.get("up_noted") != started:
+                st["up_noted"] = started
+                servers.note_up(s, events.run_id(s.name, started))
 
     # 4. schedules (only while running)
     if state != "running":
@@ -350,7 +362,7 @@ def scheduled_backup(s, st, now):
         if not st.get("backup_failed"):
             st["backup_failed"] = True
             alerts.deliver("alert", s.name, f"The scheduled backup of '{s.name}' failed: {e}. "
-                           f"Trying again in {BACKUP_RETRY // 60} minutes.", log)
+                           f"Trying again in {BACKUP_RETRY // 60} minutes.", log, record=not getattr(e, "recorded", False))
         return
     st["last_backup"] = now                         # recorded at once: a failing prune or copy below must not repeat the backup
     st.pop("backup_retry_at", None)
@@ -358,7 +370,8 @@ def scheduled_backup(s, st, now):
     log(f"{s.name}: scheduled backup")
     log_change("created scheduled backup", f"backup schedule interval ({inst.schedules.get('backup_every')}s) elapsed", s.name)
     if backups.status(made) != "verified":
-        alerts.deliver("alert", s.name, f"The scheduled backup of '{s.name}' failed verification ({made.name}).", log)
+        alerts.deliver("alert", s.name, f"The scheduled backup of '{s.name}' failed verification ({made.name}).", log,
+                       record=False)                  # the check itself wrote it down
     try:
         backups.prune(s, inst.backup_keep, quiet=True)
     except Exception as e:
