@@ -23,7 +23,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import (Button, Footer, Header, Input, Label, ListItem, ListView, Select, Switch,
                              TabbedContent, TabPane)
 
-from .. import agent, alerts, backups, core, countdown, datapacks, files, support, game, modnotes, moddoctor, mods, network, share, platform, players, remote, servers, settings_schema, speedtest, upgrade, vpn
+from .. import agent, alerts, backups, core, countdown, datapacks, files, health, support, game, llm, moderation, modnotes, moddoctor, mods, network, share, platform, players, remote, servers, settings_schema, speedtest, upgrade, vpn
 from .. import container as dk
 from ..core import SERVERS, Fail, all_servers, default_server_name, save_setting, setting
 from ..resources import Sampler
@@ -153,6 +153,11 @@ GOOD_MARK = "[green]" + escape("[ok]") + "[/]"
 BAD_MARK = "[red]" + escape("[x]") + "[/]"
 
 
+def why(e):
+    """One line for an exception in a toast: a Fail already is a sentence; anything else says what kind of trouble it was."""
+    return str(e) if isinstance(e, Fail) else f"{type(e).__name__}: {e}"
+
+
 class TuiReporter(core.Reporter):
     """Routes messages from shared service code into the dashboard (from any thread)."""
 
@@ -196,6 +201,8 @@ class ServerItem(ListItem):
         line2 = st.state
         if st.state == "running":
             line2 = f"{len(st.players)}/{st.max_players or '?'} players | {st.tps or 0:.0f} TPS"
+        if getattr(st, "managed_by", None):
+            line2 += f" | managed by {st.managed_by}"
         put(self.query_one(Label), Text.assemble(dot, (self.server_name, "bold"), "\n  ", (line2, "grey74")))
 
 
@@ -330,7 +337,12 @@ class Dashboard(App):
     def first_run_wizard(self):
         """Once, when no share mode has been chosen: ask how friends should find the server. 'Not now' counts as an answer, so
         this never nags; the Network tab keeps offering it."""
-        if share.mode() or setting("share_wizard_done") or not all_servers():
+        if not all_servers():
+            if not setting("first_run_new_server_shown"):
+                save_setting("first_run_new_server_shown", True)
+                self.action_new_server()
+            return
+        if share.mode() or setting("share_wizard_done"):
             return
         save_setting("share_wizard_done", True)
 
@@ -402,6 +414,11 @@ class Dashboard(App):
             return super().query_one(selector, expect_type) if expect_type else super().query_one(selector)
         return main.query_one(selector, expect_type) if expect_type else main.query_one(selector)
 
+    def notify(self, message, *, title="", severity="information", timeout=None, markup=False):
+        """Toasts are plain text. A jar called 'Sodium [Fabric] 1.2.jar', or an error that quotes a bracket, must not be read as
+        markup (a stray '[/x]' would raise inside the app). Nothing in mc puts markup in a toast."""
+        return super().notify(message, title=title, severity=severity, timeout=timeout, markup=markup)
+
     def watch_theme(self, name):
         if self.is_running:
             save_setting("dash_theme", name)       # the theme you pick in Ctrl+P -> "Change theme" is remembered
@@ -419,6 +436,7 @@ class Dashboard(App):
 
     def on_resize(self, event):
         self.screen.set_class(event.size.width < 110, "-narrow")      # tiles wrap 2x2 on small terminals
+        self.screen.set_class(event.size.height < 32, "-compact")     # reduce heights on short terminals
 
     def action_toggle_alerts(self):
         on = not alerts.enabled()
@@ -466,7 +484,10 @@ class Dashboard(App):
     def pane(self, name):
         if name in LAZY_PANES and not self._mounted.get(name):
             return NOT_MOUNTED                  # not built yet (or still being built: its children aren't all there): it loads when it is
-        return self.query_one(f"#pane-{name}")
+        try:
+            return self.query_one(f"#pane-{name}")
+        except Exception:
+            return NOT_MOUNTED
 
     @property
     def server(self):
@@ -709,17 +730,31 @@ class Dashboard(App):
                              lambda yes: yes and self.run_task(f"Kill {s.name}", servers.kill, s))
 
     def action_doctor(self):
-        def show(checks):
+        def gather():
+            servers = all_servers()
+            return network.doctor(servers), [(s, health.report(s)) for s in servers]
+
+        def show(result):
+            checks, reports = result
             lines, group = [], None
             for c in checks:
                 if c.group != group:
                     group = c.group
                     lines.append(f"\n[bold cyan]{group}[/]")
-                lines.append((GOOD_MARK + " " if c.good else "[yellow]![/] ") + c.message)
+                lines.append((GOOD_MARK + " " if c.good else "[yellow]![/] ") + escape(c.message))
                 if c.fix:
-                    lines.append(f"    [grey62]-> {c.fix}[/]")
+                    lines.append(f"    [grey62]-> {escape(c.fix)}[/]")
+            for s, items in reports:                         # the same report as `mc health`: one verdict, then what is behind it
+                text, level = health.verdict(items)
+                colour = {health.OK: "green", health.WARN: "yellow", health.BAD: "red"}[level]
+                lines.append(f"\n[bold cyan]Health of '{escape(s.name)}':[/] [{colour}]{escape(text)}[/]")
+                for item in items:
+                    if item.level in (health.WARN, health.BAD):
+                        lines.append(("[red]x[/] " if item.level == health.BAD else "[yellow]![/] ") + escape(item.message))
+                        if item.fix:
+                            lines.append(f"    [grey62]-> {escape(item.fix)}[/]")
             self.push_screen(TextResult("Health check", "\n".join(lines).strip()))
-        self.run_task("Health check", network.doctor, all_servers(), after=show)
+        self.run_task("Health check", gather, after=show)
 
     def action_upgrade_plan(self):
         if s := self.need_server():
@@ -747,6 +782,19 @@ class Dashboard(App):
                               "Online: " + (", ".join(d["online"]) or "nobody")]
                 self.push_screen(TextResult(f"World: {s.name}", "\n".join(lines)))
             self.run_task("World info", game.overview, s, after=show)
+
+    def action_compact_world(self):
+        if s := self.need_server():
+            if s.up():
+                return self.notify(f"Stop '{s.name}' first: compacting needs the server stopped.", severity="warning")
+            from .. import worlds
+            def finish(res):
+                saved_mb = res["saved_bytes"] / 2**20
+                if res["files_compacted"] > 0:
+                    self.notify(f"Compacted '{s.name}': {saved_mb:.1f} MB saved ({res['files_compacted']} files)")
+                else:
+                    self.notify(f"World for '{s.name}' is already compact.")
+            self.run_task(f"Compact world '{s.name}'", worlds.compact_world, s, after=finish)
 
     def action_leaderboard(self, stat="playtime"):
         if s := self.need_server():
@@ -886,14 +934,22 @@ class Dashboard(App):
             yield SystemCommand("Flying: forbid", "allow-flight off (restart to apply)",
                                 lambda: self._game("Forbid flying", game.set_flight, False))
             yield SystemCommand("World info", "Seed, day, border, who's online", self.action_world_info)
+            yield SystemCommand(f"Compact world ({cur})", "Defragment .mca files to save disk space", self.action_compact_world)
             yield SystemCommand("Leaderboard: playtime", "Most time played", self.action_leaderboard)
             yield SystemCommand("Leaderboard: deaths", "Most deaths", lambda: self.action_leaderboard("deaths"))
-            yield SystemCommand("Time: day", "Set the time to day", lambda: self._game("Time: day", game.set_time, "day"))
-            yield SystemCommand("Time: night", "Set the time to night",
-                                lambda: self._game("Time: night", game.set_time, "night"))
-            yield SystemCommand("Weather: clear", "Stop the rain", lambda: self._game("Weather: clear", game.set_weather, "clear"))
-            yield SystemCommand("Save world now", "Flush the world to disk (no backup)",
-                                lambda: self._game("Save world", game.save))
+            from .. import admin_actions
+            for act in admin_actions.ACTIONS:
+                if not act.params:
+                    def _make_runner(a):
+                        def _run():
+                            if a.danger:
+                                self.push_screen(
+                                    Confirm(f"Run {a.label}?\n{a.danger}", "Run", danger=True),
+                                    lambda yes: yes and self._game(a.label, lambda s: a.run(s, {})))
+                            else:
+                                self._game(a.label, lambda s: a.run(s, {}))
+                        return _run
+                    yield SystemCommand(f"Admin: {act.label}", f"mc do {act.key}", _make_runner(act))
             yield SystemCommand("Add datapack...", "Copy a datapack .zip/folder into the world",
                                 self.pane("files").add_datapack)
             yield SystemCommand("Check for upgrade", "Plan a Minecraft version upgrade (nothing changes)",
@@ -973,11 +1029,11 @@ class Dashboard(App):
         if not text or not (s := self.need_server()):
             return
         console = self.pane("console")
+        if text in ("/help", "help", "?"):
+            return console.write_line(HELP_TEXT, "cyan")
         word = text.lstrip("/").split(" ", 1)[0]
         if text.startswith("mc ") or (text.startswith("/") and word in mc_top_level()):
             return self.run_mc_command(s, text.removeprefix("mc ").lstrip("/"))
-        if text in ("/help", "help", "?"):
-            return console.write_line(HELP_TEXT, "cyan")
         cmd = text.lstrip("/")          # /time set day (Minecraft style) is a server command too
         if not s.accepting():
             return self.notify(f"'{s.name}' is not running. Type /start to start it.", severity="warning")
@@ -985,6 +1041,7 @@ class Dashboard(App):
 
     @work(thread=True, group="console")
     def send_console(self, s, cmd):
+        self.call_from_thread(self.activity, f"-> {cmd}", "dim")
         try:
             reply = s.run(cmd)
         except Exception as e:
@@ -1035,6 +1092,7 @@ class Dashboard(App):
     def player_button(self, bid, s):
         name = self.query_one("#pl-name", Input).value.strip()
         reason = self.query_one("#pl-reason", Input).value.strip()
+        length = self.query_one("#pl-length", Input).value.strip()
         if bid == "pl-say-go":
             text = self.query_one("#pl-say", Input).value.strip()
             if not text:
@@ -1042,10 +1100,9 @@ class Dashboard(App):
             return self.run_task("Broadcast", players.say, s, text,
                                  after=lambda _: setattr(self.query_one("#pl-say", Input), "value", ""))
         if bid == "pl-bans":
-            def show(rows):
-                lines = [f"{b['name']}  |  {b['reason'] or '(no reason)'}  |  {b['created']}" for b in rows]
+            def show(lines):
                 self.push_screen(TextResult(f"Banned on '{s.name}'", "\n".join(lines) or "Nobody is banned.", markup=False))
-            return self.run_task("Ban list", players.banned, s, after=show)
+            return self.run_task("Ban list", moderation.ban_lines, s, after=show)
         if bid == "pl-latency":
             def show(rows):
                 body = "\n".join(speedtest.format_players(rows))
@@ -1058,6 +1115,24 @@ class Dashboard(App):
         if bid == "pl-wl-online":
             return self.run_task("Whitelist everyone online", players.whitelist_online, s,
                                  after=lambda _: self.load_players(s))
+        if bid == "pl-access-set":
+            mode = self.query_one("#pl-access", Select).value
+            if not mode or mode == Select.BLANK:
+                return self.notify("Pick an access mode first.", severity="warning")
+            return self.run_task(f"Set access to {mode}", moderation.set_access, s, str(mode),
+                                 after=lambda _: self.load_players(s))
+        if bid == "pl-blocklist":
+            from .modals import BlocklistModal
+            return self.push_screen(BlocklistModal(s))
+        if bid == "pl-ban-ip":
+            if share.mode() == "hidden":
+                return self.notify("IP bans are off in hidden mode: all players arrive from the forwarder.", severity="error")
+            if not name:
+                return self.notify("Type a player name or IP address first.", severity="warning")
+            return self.push_screen(
+                Confirm(f"Ban address for {name} from '{s.name}'?", "Ban IP", danger=True),
+                lambda yes: yes and self.run_task("Ban IP " + name, moderation.ban_ip, s, name, reason,
+                                                  after=lambda _: self.load_players(s)))
         if not name:
             return self.notify("Type a player name or pick a row first.", severity="warning")
         refresh = lambda _: self.load_players(s)
@@ -1078,8 +1153,11 @@ class Dashboard(App):
             return self.run_task(f"Message {name}", players.tell, s, name, text,
                                  after=lambda _: setattr(self.query_one("#pl-msg", Input), "value", ""))
         if bid == "pl-ban":
-            return self.push_screen(Confirm(f"Ban {name} from '{s.name}'?", "Ban", danger=True),
-                                    lambda yes: yes and self.run_task("Ban " + name, players.ban, s, name, reason,
+            if length and not moderation.looks_like_duration(length):
+                return self.notify("Ban length: a number and s, m, h, d or w (3d, 12h), or leave it empty for good.", severity="warning")
+            return self.push_screen(Confirm(f"Ban {name} from '{s.name}'" + (f" for {length}" if length and length != "forever" else "") + "?",
+                                            "Ban", danger=True),
+                                    lambda yes: yes and self.run_task("Ban " + name, players.ban, s, name, reason, length or None,
                                                                         after=refresh))
         if bid in actions:
             label, fn, args = actions[bid]
@@ -1169,13 +1247,14 @@ class Dashboard(App):
             return
         try:
             entries, manual = mods.sync(s)
+            disabled = mods.disabled_files(s)
             if check_updates:
                 self.mod_updates = mods.updates_available(s)
-        except Fail as e:
-            self.call_from_thread(self.notify, str(e), severity="error")
+        except Exception as e:                                # a network error, an odd reply, a broken lock file: say so, stay open
+            self.call_from_thread(self.notify, why(e), severity="error")
             return
         if s.name == self.current:
-            self.call_from_thread(self.pane("mods").fill, entries, manual, self.mod_updates)
+            self.call_from_thread(self.pane("mods").fill, entries, manual, self.mod_updates, disabled)
             if check_updates:
                 n = len(self.mod_updates)
                 self.call_from_thread(self.notify, f"{n} update(s) available." if n else "All mods are up to date.")
@@ -1185,6 +1264,25 @@ class Dashboard(App):
         reload = lambda _: self.load_mods(s)
         if bid == "mods-check":
             self.load_mods(s, check_updates=True)
+        elif bid == "mods-toggle":
+            key = pane.selected("mods-table")
+            if not key:
+                return self.notify("Pick an installed or switched-off mod first.", severity="warning")
+            if str(key).startswith("disabled:"):
+                fname = str(key).removeprefix("disabled:")
+                self.run_task(f"Switch on {fname}", mods.enable, s, fname, after=reload)
+            else:
+                self.run_task(f"Switch off {key}", mods.disable, s, key, after=reload)
+        elif bid == "mods-undo":
+            snaps = mods.snapshots(s)
+            if not snaps:
+                return self.notify("No saved copy of the mods yet.", severity="warning")
+            self.run_task("Undo last mod change", mods.rollback, s, after=reload)
+        elif bid == "mods-preset-add":
+            preset = self.query_one("#mods-preset", Select).value
+            if not preset or preset == Select.BLANK:
+                return self.notify("Pick a preset to install first.", severity="warning")
+            self.run_task(f"Install preset '{preset}'", mods.add_preset, s, str(preset), after=reload)
         elif bid == "mods-update":
             self.run_task("Update mods", mods.update, s, after=reload)
         elif bid == "mods-add-jar":
@@ -1200,6 +1298,19 @@ class Dashboard(App):
             name = pane.selected("mods-table")
             if not name:
                 return self.notify("Pick an installed mod first.", severity="warning")
+            if not llm.enabled() or not llm.ready():
+                def _start_and_explain(yes):
+                    if yes:
+                        def _work():
+                            if not llm.ready():
+                                llm.start()
+                            return modnotes.explain(s, name)
+                        self.run_task(f"Start model & explain {name}", _work,
+                                      after=lambda out: self.push_screen(TextResult(f"About {name}", "\n".join(out), markup=False)))
+                return self.push_screen(
+                    Confirm(f"The local model is off.\nStart it in Docker to explain '{name}' (about 1 GB)?", "Start"),
+                    _start_and_explain
+                )
             self.run_task(f"Read the {name} page", modnotes.explain, s, name,
                           after=lambda out: self.push_screen(TextResult(f"About {name}", "\n".join(out), markup=False)))
         elif bid == "mods-fix":
@@ -1216,7 +1327,7 @@ class Dashboard(App):
             slug = pane.selected("mods-table")
             if not slug:
                 return self.notify("Pick an installed mod first.", severity="warning")
-            found = files.find_configs(s, slug.removesuffix(".jar"))
+            found = files.find_configs(s, slug.removesuffix(".jar"), *mods.mod_ids(s, slug))
             if not found:
                 return self.notify(f"No config files for {slug} in config/ (it may not have any, or the server hasn't "
                                    "created them yet).", severity="warning")
@@ -1238,7 +1349,7 @@ class Dashboard(App):
             name = pane.selected("dp-table")
             if not name:
                 return self.notify("Pick an installed datapack first.", severity="warning")
-            self.push_screen(Confirm(f"Remove datapack {escape(name)}? It is moved into backups/, not deleted.", "Remove",
+            self.push_screen(Confirm(f"Remove datapack {name}? It is moved into backups/, not deleted.", "Remove",
                                      danger=True),
                              lambda yes: yes and self.run_task(f"Remove {name}", datapacks.remove, s, name,
                                                                after=lambda _: pane.fill_datapacks()))
@@ -1279,8 +1390,8 @@ class Dashboard(App):
             return
         try:
             hits = datapacks.search(s, query)
-        except Fail as e:
-            self.call_from_thread(self.notify, str(e), severity="error")
+        except Exception as e:
+            self.call_from_thread(self.notify, why(e), severity="error")
             return
         self.call_from_thread(self.pane("mods").fill_dp_results, hits)
         if not hits:
@@ -1297,8 +1408,8 @@ class Dashboard(App):
             return
         try:
             hits = mods.search(s, query)
-        except Fail as e:
-            self.call_from_thread(self.notify, str(e), severity="error")
+        except Exception as e:
+            self.call_from_thread(self.notify, why(e), severity="error")
             return
         self.call_from_thread(self.pane("mods").fill_results, hits)
         if not hits:
@@ -1311,7 +1422,7 @@ class Dashboard(App):
             return self.notify("Pick a backup first.", severity="warning")
         was_running = s.up()
         try:
-            question = f"Replace the world of '{s.name}'?\n\n" + escape(backups.describe_text(backups.describe(s, name)))
+            question = f"Replace the world of '{s.name}'?\n\n" + backups.describe_text(backups.describe(s, name))
         except Fail as e:
             return self.notify(str(e), severity="error")
 

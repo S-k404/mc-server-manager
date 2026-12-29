@@ -20,7 +20,7 @@ import time
 
 from . import platform, share, vpn
 from .atomic import write_json_atomic
-from .core import ROOT, all_servers, set_property
+from .core import ROOT, all_servers, set_property, setting
 
 STATE_FILE = ROOT / ".mc-voice.json"        # per server: the voice_host mc wrote, and a restart that is waiting for the room to empty
 DEFAULT_PORT = 24454
@@ -118,7 +118,7 @@ def ensure_port(s):
 
 def route(s):
     """'vpn' = audio should travel through the internet address, 'direct' = straight to this Mac."""
-    if not (vpn.enabled() and vpn.forward_server() == s.name):
+    if not (vpn.enabled() and setting("vpn_desired", True) and vpn.forward_server() == s.name):
         return "direct"
     if share.mode() == "hidden":
         return "vpn"                            # nobody can reach the Wi-Fi: audio has to come the way the game does
@@ -180,13 +180,17 @@ def pending_restart(s):
 def maintain(s, log=print, now=None, settle=SETTLE):
     """Agent step: sync voice_host; when it changed under a running server, restart the server once the change has stood for a
     while and nobody is on it (the mod reads its config at start). Returns what it did, or ''."""
+    if s.mcserve_run() is not None:
+        return ""                                   # mcserve runs this world: its files and restarts are mcserve's business
     now = now or time.time()
     done = ""
     try:
         changed = sync(s, now)
     except OSError as e:
         return f"voice chat: couldn't update its config: {e}"
-    if s.up():
+    state = _load()
+    entry = state.get(s.name) or {}
+    if s.up() and not entry.get("pending"):         # a restart is already waiting: the old log line would only move the port again
         try:
             moved = ensure_port(s)                  # acts only when the log shows the voice port could not be opened
         except OSError:
@@ -194,8 +198,8 @@ def maintain(s, log=print, now=None, settle=SETTLE):
         if moved:
             changed = (changed + "; " if changed else "") + moved
             _bump(s.name, now)
-    state = _load()
-    entry = state.get(s.name) or {}
+            state = _load()                         # _bump wrote its time into the file: read it back before merging ours in
+            entry = state.get(s.name) or {}
     if changed:
         log(f"{s.name}: {changed}")
         done = changed

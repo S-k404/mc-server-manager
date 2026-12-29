@@ -18,17 +18,23 @@ class Loader:
     login_mods: bool = False        # EasyAuth can run on it (needed for offline/cracked accounts)
     installer: bool = False         # set up by running the loader's installer jar
     project_type: str = "mod"       # Modrinth project type to search: mod | plugin
+    mrpack: str = ""                # this loader's key in a .mrpack's "dependencies" ("" = a client pack makes no sense for it)
+    curseforge_types: tuple = ()    # CurseForge modLoaderType enum (1=Forge, 4=Fabric, 5=Quilt, 6=NeoForge)
 
 
 LOADERS = {
     "fabric": Loader("fabric", "Fabric", "Mods. Light and fast; the best-supported mod loader for new versions.",
-                     "mods", ("fabric",), ("fabric.mod.json",), login_mods=True),
+                     "mods", ("fabric",), ("fabric.mod.json",), login_mods=True, mrpack="fabric-loader",
+                     curseforge_types=(4,)),
     "quilt": Loader("quilt", "Quilt", "Mods. Runs Fabric mods too, plus Quilt-only ones.",
-                    "mods", ("quilt", "fabric"), ("quilt.mod.json", "fabric.mod.json"), login_mods=True, installer=True),
+                     "mods", ("quilt", "fabric"), ("quilt.mod.json", "fabric.mod.json"), login_mods=True, installer=True,
+                     mrpack="quilt-loader", curseforge_types=(5, 4)),
     "neoforge": Loader("neoforge", "NeoForge", "Mods. Big content mods and modpacks (the successor to Forge).",
-                       "mods", ("neoforge",), ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"), installer=True),
+                       "mods", ("neoforge",), ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"), installer=True,
+                       mrpack="neoforge", curseforge_types=(6, 1)),
     "forge": Loader("forge", "Forge", "Mods. The classic loader; older and large modpacks.",
-                    "mods", ("forge",), ("META-INF/mods.toml",), installer=True),
+                    "mods", ("forge",), ("META-INF/mods.toml",), installer=True, mrpack="forge",
+                    curseforge_types=(1,)),
     "paper": Loader("paper", "Paper", "Plugins. Highest performance for survival / minigame servers; no client mods.",
                     "plugins", ("paper", "bukkit", "spigot"), ("plugin.yml", "paper-plugin.yml"),
                     separate_dimensions=True, project_type="plugin"),
@@ -39,6 +45,19 @@ KEYS = tuple(LOADERS)
 
 def get(key):
     return LOADERS.get(key) or LOADERS["vanilla"]
+
+
+def pack_loader(dependencies):
+    """(loader key, loader version) a .mrpack asks for, from its "dependencies" ({"minecraft": ..., "fabric-loader": ...}), else None."""
+    for key, loader in LOADERS.items():
+        if loader.mrpack and loader.mrpack in (dependencies or {}):
+            return key, str(dependencies[loader.mrpack] or "") or None
+    return None
+
+
+def pack_loader_names():
+    """Modrinth's loader names for every loader a modpack can be made for."""
+    return [name for loader in LOADERS.values() if loader.mrpack for name in loader.modrinth[:1]]
 
 
 def launch_args(inst):
@@ -55,10 +74,24 @@ def launch_args(inst):
     return ["-jar", "server.jar", "nogui"]            # vanilla, and Paper (its jar is saved as server.jar)
 
 
-def gc_flags(ram_gb, gc="g1"):
+COMPACT_HEADERS_JAVA = 25       # first Java where -XX:+UseCompactObjectHeaders is a product flag (JEP 519)
+
+
+def uses_compact_headers(java_major, gc="g1", compact=True):
+    """True when a server with this Java, collector and setting is started with compact object headers (see `gc_flags`)."""
+    return bool(compact) and gc == "g1" and java_major >= COMPACT_HEADERS_JAVA
+
+
+def gc_flags(ram_gb, gc="g1", java_major=0, compact=True):
     """JVM memory + garbage-collector flags. Measured on this project's `modded` server with a Chunky pregeneration
     (same speed, 33% less total pause and a 3.6x shorter worst pause than plain G1; ZGC pauses ~1 ms but is ~25% slower
-    and uses ~70% more memory, so it is opt-in)."""
+    and uses ~70% more memory, so it is opt-in).
+
+    `-XX:+UseCompactObjectHeaders` (smaller object headers: less heap, a little less CPU) is a product flag from Java 25 (JEP 519);
+    on 24 it was experimental and an older JVM refuses to start with an option it does not know, so it needs `java_major >= 25`.
+    It is added for G1 only, the combination this project's default uses. It is NOT measured on this Mac: to compare, run the same
+    Chunky pregeneration (as in the 2026-10-02 G1 benchmark) with `mc set compact_headers false` and again with `true`, and look at
+    `/tick query` and the heap in `mc stats`."""
     heap = [f"-Xms{ram_gb}G", f"-Xmx{ram_gb}G"]
     if gc == "zgc":
         return [*heap, "-XX:+UseZGC", "-XX:+DisableExplicitGC"]
@@ -73,4 +106,5 @@ def gc_flags(ram_gb, gc="g1"):
     else:
         sized = ["-XX:G1NewSizePercent=30", "-XX:G1MaxNewSizePercent=40", "-XX:G1HeapRegionSize=8M",
                  "-XX:G1ReservePercent=20", "-XX:InitiatingHeapOccupancyPercent=15"]
-    return [*heap, *shared, *sized]
+    compact_flag = ["-XX:+UseCompactObjectHeaders"] if uses_compact_headers(java_major, gc, compact) else []
+    return [*heap, *shared, *sized, *compact_flag]

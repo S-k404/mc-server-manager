@@ -1,6 +1,7 @@
 """Minimal Source-RCON client (what Minecraft speaks on rcon.port)."""
 import itertools
 import re
+import select
 import socket
 import struct
 import threading
@@ -13,6 +14,10 @@ COLOR = re.compile("\u00a7.")
 
 class RconError(Exception):
     pass
+
+
+class RconTimeout(RconError):
+    """The server got the command but did not answer in time. It may still run it, so it is never sent a second time."""
 
 
 def encode(req_id, kind, body):
@@ -73,16 +78,35 @@ class Rcon:
                     raise RconError("RCON password rejected")
                 return
 
-    def command(self, cmd):
-        """Run a console command; returns its reply with colour codes removed."""
+    def _closed_by_server(self):
+        """Has the server closed our idle connection (a restart does)? Looked at before sending, so a command is not written into
+        a dead socket and then guessed about."""
+        try:
+            readable, _, _ = select.select([self.sock], [], [], 0)
+            return bool(readable) and self.sock.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
+    def command(self, cmd, timeout=None):
+        """Run a console command; returns its reply with colour codes removed.
+
+        A command is sent again only when it can't have run: the connection could not be made, or the server had already closed
+        it. If the command was sent and no answer comes within `timeout` seconds (default: this client's), RconTimeout is raised
+        and the command is NOT repeated (`give x diamond 64` ran three times when it was)."""
+        wait = timeout or self.timeout
         with self.lock:
             for attempt in (1, 2):
+                sent = False
                 try:
+                    if self.sock is not None and self._closed_by_server():
+                        self.close()
                     if self.sock is None:
                         self._connect()
+                    self.sock.settimeout(wait)
                     # Minecraft reads one packet per socket read, so never pipeline packets.
                     cmd_id = next(self.ids)
                     self.sock.sendall(encode(cmd_id, COMMAND, cmd))
+                    sent = True
                     req_id, _, body = self._read_packet()
                     while req_id != cmd_id:
                         req_id, _, body = self._read_packet()
@@ -99,6 +123,12 @@ class Rcon:
                             if req_id == cmd_id:
                                 parts.append(body)
                     return COLOR.sub("", "".join(parts)).strip()
+                except TimeoutError as e:
+                    self.close()                              # a late reply must not be mistaken for the next command's
+                    if sent:
+                        raise RconTimeout(f"no answer to {cmd!r} within {wait:g} s; the server may still run it") from e
+                    if attempt == 2:                          # never reached the server (connect or login timed out)
+                        raise RconError(str(e)) from e
                 except (OSError, RconError) as e:
                     self.close()
                     if attempt == 2 or (isinstance(e, RconError) and "password" in str(e)):

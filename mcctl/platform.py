@@ -1,4 +1,5 @@
 """Everything OS-specific lives here, so mcctl runs on macOS, Linux, and Windows 11."""
+import ctypes
 import functools
 import os
 import platform as _platform
@@ -169,11 +170,63 @@ def tail_file(path, lines=40, follow=False):
         except KeyboardInterrupt:
             pass
 
+_libc = None
+_clonefile_func = None
+if IS_MAC:
+    try:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        if hasattr(_libc, "clonefile"):
+            _clonefile_func = _libc.clonefile
+            _clonefile_func.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+            _clonefile_func.restype = ctypes.c_int
+    except Exception:
+        _clonefile_func = None
+
+
+def clone_file(src, dst):
+    """Copy a file using copy-on-write cloning on macOS APFS (clonefile(2)). Falls back to shutil.copy2."""
+    src_path = os.fspath(src)
+    dst_path = os.fspath(dst)
+    if os.path.isdir(dst_path):
+        dst_path = os.path.join(dst_path, os.path.basename(src_path))
+    if _clonefile_func is not None:
+        if os.path.lexists(dst_path):
+            try:
+                os.unlink(dst_path)
+            except OSError:
+                pass
+        try:
+            res = _clonefile_func(os.fsencode(src_path), os.fsencode(dst_path), 0)
+            if res == 0:
+                return dst_path
+        except (OSError, ValueError):
+            pass
+    return shutil.copy2(src, dst)
+
+
+def clone_tree(src, dst, symlinks=False, ignore=None, copy_function=None, ignore_dangling_symlinks=False, dirs_exist_ok=False):
+    """Copy a directory tree using copy-on-write cloning on macOS APFS.
+    Without an ignore filter and when destination does not exist, uses clonefile(2) to clone
+    the entire directory tree instantly in one syscall.
+    With an ignore filter, delegates to shutil.copytree using clone_file for each file."""
+    src_path = os.fspath(src)
+    dst_path = os.fspath(dst)
+    if _clonefile_func is not None and ignore is None and not dirs_exist_ok and not os.path.exists(dst_path):
+        try:
+            res = _clonefile_func(os.fsencode(src_path), os.fsencode(dst_path), 0)
+            if res == 0:
+                return dst_path
+        except (OSError, ValueError):
+            pass
+    cf = copy_function or (clone_file if _clonefile_func is not None else shutil.copy2)
+    return shutil.copytree(src, dst, symlinks=symlinks, ignore=ignore, copy_function=cf,
+                           ignore_dangling_symlinks=ignore_dangling_symlinks, dirs_exist_ok=dirs_exist_ok)
+
 
 def keep_awake_prefix():
     """Command prefix that stops the machine sleeping while a server runs."""
     if IS_MAC and shutil.which("caffeinate"):
-        return ["caffeinate", "-i"]
+        return ["caffeinate", "-i", "-s"]
     return []
 
 
@@ -259,6 +312,42 @@ def proton_allows_lan():
     return None
 
 
+def power_notes():
+    """Plain sentences about why this Mac may run a server slower than it could: Low Power Mode, a CPU that macOS has slowed because
+    it is hot, being on battery. [] on other systems, when nothing is wrong and when an answer can't be read. Read-only: mc never
+    changes the Mac's settings (it only says where to). Cached for 30 s."""
+    return _cached("power_notes", 30, _power_notes)
+
+
+def _mac_text(*cmd):
+    """A Mac command's output, '' if it is missing, fails or hangs."""
+    try:
+        return subprocess.run(list(cmd), capture_output=True, text=True, timeout=5).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _power_notes():
+    if not IS_MAC:
+        return []
+    notes = []
+    try:
+        modes = dict(re.findall(r"^\s*(lowpowermode|powermode)\s+(\d+)", _mac_text("pmset", "-g"), re.M))
+        if modes.get("lowpowermode") == "1" or modes.get("powermode") == "1":     # powermode: 0 automatic, 1 low, 2 high
+            notes.append("Low Power Mode is on: macOS slows the CPU to save power, so chunks and game ticks take longer. "
+                         "Turn it off in System Settings > Battery.")
+        limit = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", _mac_text("pmset", "-g", "therm"))
+        if limit and int(limit.group(1)) < 100:
+            notes.append(f"macOS has slowed the CPU to {limit.group(1)}% of its speed because the Mac is hot. "
+                         "Give it air and a hard surface, and it speeds up again.")
+        battery = psutil.sensors_battery()
+        if battery is not None and battery.power_plugged is False:
+            notes.append("The Mac is on battery power: plug it in to keep a server at full speed.")
+    except Exception:                                            # an odd answer must never stop `mc tune`
+        pass
+    return notes
+
+
 def copy_to_clipboard(text):
     tools = (["clip"],) if IS_WIN else (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])
     for tool in tools:
@@ -303,4 +392,44 @@ def java_bins(runtime_dir):
 def tmux_path():
     if IS_WIN:
         return shutil.which("tmux") or "tmux"
-    return shutil.which("tmux") or ("/opt/homebrew/bin/tmux" if IS_MAC else "/usr/bin/tmux")
+    found = shutil.which("tmux")
+    if found:
+        return found
+    if IS_MAC:
+        for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/opt/local/bin/tmux"):
+            if Path(p).is_file():
+                return p
+        return "/opt/homebrew/bin/tmux"
+    return "/usr/bin/tmux"
+
+
+def memory_pressure_free_percent():
+    """macOS memory free percentage from `memory_pressure -Q`, None if unavailable. Cached for 5 s."""
+    return _cached("memory_pressure", 5, _memory_pressure_free_percent)
+
+
+def _memory_pressure_free_percent():
+    if not IS_MAC:
+        return None
+    m = re.search(r"free percentage:\s*(\d+)%", _mac_text("memory_pressure", "-Q"))
+    return int(m.group(1)) if m else None
+
+
+def cpu_name():
+    """CPU brand string, cached."""
+    return _cached("cpu_name", 3600, _cpu_name)
+
+
+def _cpu_name():
+    if IS_MAC:
+        name = _mac_text("sysctl", "-n", "machdep.cpu.brand_string").strip()
+        if name:
+            return name
+    try:
+        for line in open("/proc/cpuinfo", encoding="utf-8", errors="replace"):
+            if line.lower().startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return _platform.processor() or _platform.machine()
+

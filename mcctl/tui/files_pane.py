@@ -33,6 +33,7 @@ class FilesPane(Pane):
                 yield ServerTree(".", id="files-tree")
                 with Vertical(id="files-actions"):
                     yield Button("Import world...", id="fl-import-world")
+                    yield Button("From singleplayer saves...", id="fl-import-sp")
                     yield Button("Export world...", id="fl-export-world")
                     yield Button("Export client pack...", id="fl-export-pack")
                     yield Button("Add a file here...", id="fl-add-file")
@@ -164,6 +165,17 @@ class FilesPane(Pane):
                                                      after=lambda _: self.refresh_tree()))
             app.push_screen(PathPicker("Import a world", "world", hint="Pick a world folder or a .zip. "
                                        "The server must be stopped."), chosen)
+        elif bid == "fl-import-sp":
+            from .modals import SingleplayerPicker
+            def chosen_sp(path):
+                if not path:
+                    return
+                app.push_screen(
+                    Confirm(f"Replace the world of '{s.name}' with {path.name}?\nThe current world is kept in backups/.",
+                            yes="Import", danger=True),
+                    lambda yes: yes and app.run_task("Import singleplayer world", backups.world_import, s, str(path),
+                                                     after=lambda _: self.refresh_tree()))
+            app.push_screen(SingleplayerPicker(), chosen_sp)
         elif bid == "fl-export-world":
             app.push_screen(PathPicker("Export the world to...", "folder", start="~/Downloads",
                                        hint="A zip of the world is written into the folder you pick."),

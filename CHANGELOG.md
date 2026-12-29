@@ -5,12 +5,30 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Menu bar icon (macOS).** `mc menubar` shows a status dot and the player count, with pages for players, the network, the system and recent activity.
+- **Mod checks before launch.** `mc start` refuses a server with blocking mod problems (`--force-mods` overrides), keeps the last set
+  of mods that booted (`mc mods rollback --good`), and `mc crash` names the mod behind a crash.
+- **`mc pregen` and `mc tune`.** Pre-generate the world around spawn with Chunky; `mc tune` checks performance mods and warns about
+  Low Power Mode, a hot CPU or battery power on a Mac. Java 25 compact object headers are a setting.
+- **OpenVPN over TCP** for the container's VPN (`mc vpn setup --openvpn`), for networks that drop WireGuard.
+- **Sharing a folder with the mcserve web portal.** Both tools take the same locks; a world mcserve runs shows "managed by mcserve"
+  and mc leaves it alone (`servers/<name>/.mcserve-run.json`).
+- Moderation, chat and admin actions, world tools, idle stop, health and sysinfo commands, `mc help` / `mc commands`.
+
 ### Fixed
 - **Windows, text files.** `server.properties`, the logs and mc's own files are read and written as UTF-8 instead of the Windows code
   page, so a non-ASCII server name or message stays intact. A `server.properties` that is not UTF-8 (written by an older mc or by hand)
   still reads, and changing one setting leaves every other line byte for byte as it was, line endings included.
 - **Windows, without administrator rights.** `mc agent install` no longer fails with "Access is denied" for a user who is not an
   administrator: the task then starts the agent when that user logs on, instead of when any user does.
+- **Docker or RCON not answering.** A silent Docker is no longer read as "stopped": `mc stop`, `mc kill`, backups and world changes
+  refuse, and the agent leaves the server alone until Docker replies.
+- **Countdowns and crash restarts.** Stopping a server drops its pending restart, and neither a countdown nor the agent starts a server
+  that was stopped meanwhile.
+- **`mc world compact`** only moves chunks; a region file that does not add up is left as it was and named in a warning. The
+  `--upgrade` step now stops the server when the conversion is done and allows up to 6 hours.
+- **Worlds run by mcserve** are reached over RCON only, and are not backed up unless saving can be paused.
 
 ## [3.1.0] - 2026-12-06
 

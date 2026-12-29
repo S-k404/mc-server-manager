@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from . import container as dk
 from . import events, servers
 from .atomic import write_json_atomic
 from .core import ROOT, die, ok
@@ -35,13 +36,28 @@ def _path(s):
     return s.state_dir / "pending.json"
 
 
-def pending(s):
-    """{'action', 'at', 'id'} while a countdown is running for this server, else None."""
+STALE_AFTER = 120      # seconds past its time: the process that was counting is gone (killed, or the Mac slept through it)
+
+
+def pending(s, now=None):
+    """{'action', 'at', 'id'} while a countdown is running for this server, else None. A plan more than STALE_AFTER seconds
+    past due is removed and ignored: it would otherwise block every later restart and stop for good."""
     try:
         data = json.loads(_path(s).read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
-    return data if data.get("action") in ACTIONS and data.get("at", 0) > 0 else None
+    if not isinstance(data, dict):
+        return None
+    at = data.get("at")
+    if data.get("action") not in ACTIONS or isinstance(at, bool) or not isinstance(at, (int, float)) or at <= 0:
+        return None
+    if (now or time.time()) - at > STALE_AFTER:
+        try:
+            _path(s).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return data
 
 
 def label(seconds):
@@ -56,11 +72,13 @@ def schedule(s, action, seconds, spawn=True, now=None):
     """Start a countdown. Returns the plan. spawn=False only writes the plan (tests)."""
     if action not in ACTIONS:
         die("Countdown actions are restart and stop.")
+    s.refuse_if_mcserve()                           # don't warn the players of a world mc couldn't stop at the end anyway
     if isinstance(seconds, str):
         seconds = parse_delay(seconds)
-    if pending(s):
-        die(f"'{s.name}' already has a countdown ({pending(s)['action']}). Cancel it first: mc -s {s.name} cancel")
-    plan = {"action": action, "at": (now or time.time()) + seconds, "id": secrets.token_hex(4)}
+    current = pending(s, now)
+    if current:
+        die(f"'{s.name}' already has a countdown ({current['action']}). Cancel it first: mc -s {s.name} cancel")
+    plan = {"action": action, "at": (now or time.time()) + seconds, "id": secrets.token_hex(4), "up": s.up()}
     s.state_dir.mkdir(exist_ok=True)
     write_json_atomic(_path(s), plan, indent=None)
     events.add(s.name, action, f"{action} scheduled in {label(seconds)}")
@@ -72,8 +90,8 @@ def schedule(s, action, seconds, spawn=True, now=None):
     return plan
 
 
-def cancel(s, say=True):
-    plan = pending(s)
+def cancel(s, say=True, now=None):
+    plan = pending(s, now)
     if not plan:
         die(f"'{s.name}' has no countdown running.")
     _path(s).unlink(missing_ok=True)
@@ -83,6 +101,14 @@ def cancel(s, say=True):
     ok(f"Cancelled the {plan['action']} of '{s.name}'.")
 
 
+def drop(s, action):
+    """Forget a pending countdown of this kind, quietly: a stop (or a restart done now) has overtaken it."""
+    plan = pending(s)
+    if plan and plan["action"] == action:
+        _path(s).unlink(missing_ok=True)
+        events.add(s.name, "info", f"the scheduled {action} was dropped: the server was stopped")
+
+
 def announce(s, action, seconds):
     if s.accepting():
         s.run(f"say Server {ACTIONS[action]} in {label(seconds)}")
@@ -90,7 +116,7 @@ def announce(s, action, seconds):
 
 def run(s, plan_id, sleep=time.sleep, clock=time.time, do=None):
     """The countdown loop (runs in the detached process). Returns 'done', or 'cancelled' if the plan went away."""
-    plan = pending(s)
+    plan = pending(s, clock())
     if not plan or plan["id"] != plan_id:
         return "cancelled"
     left = plan["at"] - clock()
@@ -98,7 +124,7 @@ def run(s, plan_id, sleep=time.sleep, clock=time.time, do=None):
     if left > 0:
         announce(s, plan["action"], left)
     while True:
-        plan = pending(s)
+        plan = pending(s, clock())
         if not plan or plan["id"] != plan_id:
             return "cancelled"
         left = plan["at"] - clock()
@@ -110,5 +136,8 @@ def run(s, plan_id, sleep=time.sleep, clock=time.time, do=None):
             break
         sleep(min(1.0, left))
     _path(s).unlink(missing_ok=True)
+    if plan["action"] == "restart" and plan.get("up") and not s.up() and not (s.docker and dk.unanswered(s.container)):
+        events.add(s.name, "info", "no restart: the server stopped during the countdown")   # /stop in the game, or a crash
+        return "cancelled"
     (do or {"restart": servers.restart, "stop": servers.stop}[plan["action"]])(s)
     return "done"

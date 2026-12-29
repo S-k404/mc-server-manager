@@ -7,7 +7,7 @@ from datetime import datetime
 
 from rich.text import Text
 from textual.app import ComposeResult
-from textual import on
+from textual import on, work
 from textual.css.query import NoMatches
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -78,13 +78,14 @@ class OverviewPane(Pane):
             with Horizontal(classes="buttons"):
                 yield Button("Start", id="ov-start", variant="success")
                 yield Button("Stop", id="ov-stop", variant="error")
-                yield Button("Restart", id="ov-restart")
+                yield Button("Restart", id="ov-restart", variant="warning")
                 yield Button("Restart in...", id="ov-restart-in")
-                yield Button("Backup", id="ov-backup")
+                yield Button("Backup", id="ov-backup", variant="primary")
             with Horizontal(classes="buttons"):
                 yield Button("Copy address", id="ov-address")
                 yield Button("Copy invite", id="ov-invite")
-                yield Button("Health check", id="ov-doctor")
+                yield Button("Health check", id="ov-doctor", variant="primary")
+            yield Static("Health: checking...", id="ov-health")
             yield Static(id="ov-info", classes="card")
             with Section("RECENT EVENTS"):
                 yield CopyLog(id="ov-events", wrap=True, markup=False, max_lines=60)
@@ -98,7 +99,10 @@ class OverviewPane(Pane):
                     yield Button("Restart selected", id="ov-f-restart")
 
     _events_key = None
+    _events_sig = None                  # (server, mtime, size) of the event log when it was last read
+    _fleet_key = None                   # the fleet table's rows as last drawn
     _backup_cache = None
+    _last_health = 0.0
 
     def on_mount(self):
         self.setup_when_built(self._setup)
@@ -111,6 +115,22 @@ class OverviewPane(Pane):
     def load(self, server):
         super().load(server)
         self._events_key = None
+        self._events_sig = None
+        self._fleet_key = None
+        self._last_health = 0.0
+
+    @work(thread=True, exclusive=True, group="ov-health")
+    def refresh_health(self, s):
+        try:
+            from .. import health
+            items = health.report(s)
+            v_text, level = health.verdict(items)
+            col = {health.OK: "green", health.WARN: "yellow", health.BAD: "red"}.get(level, "grey62")
+            mark = {health.OK: "[ok]", health.WARN: "[!]", health.BAD: "[x]"}.get(level, "*")
+            text = f"Health: [{col}]{mark} {v_text}[/]  (click Health check for details)"
+            self.app.call_from_thread(self.query_one("#ov-health", Static).update, text)
+        except Exception:
+            pass
 
     def active_alerts(self, name):
         from .. import agent
@@ -191,6 +211,7 @@ class OverviewPane(Pane):
             info.add_row("Crash", Text(snap.crash[s.name], style="red"))
         info.add_row("Join", f"this Mac: {addr['this_mac']}    Wi-Fi: {network.wifi_label(addr)}")
         flags = [f for f, on in (("autostart", inst.autostart), ("keep-alive", inst.keep_alive),
+                                 (f"stops after {inst.idle_stop} min empty", inst.idle_stop),
                                  ("backup on stop", inst.autobackup)) if on]
         info.add_row("Options", ", ".join(flags) or "-")
         info.add_row("Automation", self.automation_text(inst))
@@ -204,10 +225,22 @@ class OverviewPane(Pane):
         self.query_one("#ov-restart", Button).disabled = not up
         self.query_one("#ov-restart-in", Button).disabled = not up
         self.query_one("#ov-address", Button).disabled = not public
+        now = time.monotonic()
+        if s and now - getattr(self, "_last_health", 0.0) >= 10:
+            self._last_health = now
+            self.refresh_health(s)
         self.refresh_events(s)
         self.refresh_fleet(snap)
 
     def refresh_events(self, s):
+        try:
+            st = events.path().stat()
+            sig = (s.name, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (s.name, None, None)
+        if sig == self._events_sig:
+            return                                           # the log was not written to: skip reading and parsing up to 1 MB of it
+        self._events_sig = sig
         rows = events.recent(12, server=s.name)
         key = (s.name, tuple((e["ts"], e["text"]) for e in rows))
         if key == self._events_key:
@@ -228,18 +261,24 @@ class OverviewPane(Pane):
         if not many:
             return
         from .. import vpn
+        backups_info = self.last_backups()
+        rows = []
+        for name, x in snap.servers.items():
+            when, status = backups_info.get(name, ("-", None))
+            public = vpn.public_address() if vpn.enabled() and vpn.forward_server() == name else ""
+            rows.append((name, x.state, f"{len(x.players)}/{x.max_players}" if x.max_players else "-",
+                         f"{x.tps:.1f}" if x.tps else "-",
+                         f"{x.ram_gb:.1f}/{x.ram_max_gb} GB" if x.ram_gb is not None else "-", fmt_uptime(x.uptime_s),
+                         when, status, public or ""))
+        if rows == self._fleet_key:
+            return                                           # same rows as a second ago: no rewrite, no cursor jump
+        self._fleet_key = rows
         t = self.query_one("#ov-fleet", CopyTable)
         keep = t.cursor_row
         t.clear()
-        backups_info = self.last_backups()
-        for name, x in snap.servers.items():
-            when, status = backups_info.get(name, ("-", None))
-            mark = Text(when, style=BAD if status == "corrupt" else "grey70")
-            public = vpn.public_address() if vpn.enabled() and vpn.forward_server() == name else ""
-            t.add_row(name, Text(x.state, style=STATE_STYLE.get(x.state, "")),
-                      f"{len(x.players)}/{x.max_players}" if x.max_players else "-", f"{x.tps:.1f}" if x.tps else "-",
-                      f"{x.ram_gb:.1f}/{x.ram_max_gb} GB" if x.ram_gb is not None else "-", fmt_uptime(x.uptime_s),
-                      mark, public or "", key=name)
+        for name, state, players_, tps, ram, uptime, when, status, public in rows:
+            t.add_row(name, Text(state, style=STATE_STYLE.get(state, "")), players_, tps, ram, uptime,
+                      Text(when, style=BAD if status == "corrupt" else "grey70"), public, key=name)
         if t.row_count:
             t.move_cursor(row=min(keep, t.row_count - 1))
 
@@ -255,7 +294,7 @@ class OverviewPane(Pane):
             bits = [Text("agent not installed", style="yellow")]
         else:
             age = agent.heartbeat_age()
-            bits = [Text("agent running")] if age is not None and age < agent.TICK * 3 else \
+            bits = [Text("agent running")] if age is not None and age < agent.STALE_AFTER else \
                    [Text("agent not checking in", style="yellow")]
         bits += [Text(d) for d in agent.describe(inst.schedules)]
         return Text(" | ").join(bits) if bits else Text("-")
@@ -304,8 +343,38 @@ class ResourcesPane(Pane):
                             yield HeatSparkline(id=f"spark-{key}", classes="heat")
                 yield Label("All servers", classes="sub-title")
                 yield CopyTable(id="res-servers", cursor_type="none", zebra_stripes=True)
+            with Section("SERVER HEALTH", id="res-health-sec"):
+                yield Static("Checking health...", id="res-health-body")
 
     range = "5m"
+    _last_health = 0.0
+
+    def load(self, server):
+        super().load(server)
+        self._last_health = 0.0
+
+    @work(thread=True, exclusive=True, group="res-health")
+    def refresh_health(self, s):
+        try:
+            from .. import health
+            items = health.report(s)
+            v_text, level = health.verdict(items)
+            col = {health.OK: "green", health.WARN: "yellow", health.BAD: "red"}.get(level, "grey62")
+            mark = {health.OK: "[ok]", health.WARN: "[!]", health.BAD: "[x]"}.get(level, "*")
+            lines_out = [f"Verdict: [{col}]{mark} {v_text}[/]", ""]
+            not_ok = [i for i in items if i.level != health.OK]
+            if not_ok:
+                for i in not_ok:
+                    icol = "red" if i.level == health.BAD else "yellow"
+                    imark = "[x]" if i.level == health.BAD else "[!]"
+                    lines_out.append(f"[{icol}]{imark} {i.group}: {i.message}[/]")
+                    if i.fix:
+                        lines_out.append(f"    -> {i.fix}")
+            else:
+                lines_out.append("[green]All checks healthy.[/]")
+            self.app.call_from_thread(self.query_one("#res-health-body", Static).update, "\n".join(lines_out))
+        except Exception:
+            pass
     _hist = None          # (fetched at, range, {key: values}) so 1 h / 24 h graphs read the history file every ~15 s, not every sample
 
     def on_button_pressed(self, event: Button.Pressed):
@@ -331,7 +400,10 @@ class ResourcesPane(Pane):
         cache = self._hist[2]
         k = (kind, key, name)
         if k not in cache:
-            cache[k] = metrics.series(kind, key, metrics.RANGES[self.range], name)
+            seconds = metrics.RANGES[self.range]
+            if "rows" not in cache:                          # every graph of this refresh shares one read of the file
+                cache["rows"] = metrics.recent(seconds)
+            cache[k] = metrics.series(kind, key, seconds, name, rows=cache["rows"])
         return cache[k]
 
     def on_mount(self):
@@ -348,16 +420,25 @@ class ResourcesPane(Pane):
         self._snap = snap
         self.update_system(snap)
         self.update_server(snap)
+        now = time.monotonic()
+        s = self.server
+        if s and now - getattr(self, "_last_health", 0.0) >= 10:
+            self._last_health = now
+            self.refresh_health(s)
+        rows = [(name, x.state,
+                 f"{x.cpu_percent:.0f}%" if x.cpu_percent is not None else "-",
+                 f"{x.ram_gb:.1f}/{x.ram_max_gb} GB" if x.ram_gb is not None else f"-/{x.ram_max_gb} GB",
+                 f"{x.tps:.1f}" if x.tps else "-", f"{x.mspt:.1f}" if x.mspt else "-",
+                 f"{x.p95:.1f}" if x.p95 else "-",
+                 f"{len(x.players)}/{x.max_players}" if x.max_players else "-",
+                 fmt_uptime(x.uptime_s), f"{x.world_mb:.0f} MB" if x.world_mb else "-") for name, x in snap.servers.items()]
+        if rows == getattr(self, "_rows_key", None):
+            return                                           # nothing changed since the last second: leave the table alone
+        self._rows_key = rows
         t = self.query_one("#res-servers", CopyTable)
         t.clear()
-        for name, x in snap.servers.items():
-            t.add_row(name, Text(x.state, style=STATE_STYLE.get(x.state, "")),
-                      f"{x.cpu_percent:.0f}%" if x.cpu_percent is not None else "-",
-                      f"{x.ram_gb:.1f}/{x.ram_max_gb} GB" if x.ram_gb is not None else f"-/{x.ram_max_gb} GB",
-                      f"{x.tps:.1f}" if x.tps else "-", f"{x.mspt:.1f}" if x.mspt else "-",
-                      f"{x.p95:.1f}" if x.p95 else "-",
-                      f"{len(x.players)}/{x.max_players}" if x.max_players else "-",
-                      fmt_uptime(x.uptime_s), f"{x.world_mb:.0f} MB" if x.world_mb else "-")
+        for row in rows:
+            t.add_row(row[0], Text(row[1], style=STATE_STYLE.get(row[1], "")), *row[2:])
 
     TILE_TITLES = {"cpu": "CPU", "ram": "RAM", "disk": "Disk", "net": "Network", "scpu": "Server CPU",
                    "sram": "Server RAM", "lag": "Lag", "players": "Players"}
@@ -687,25 +768,34 @@ class PlayersPane(Pane):
     def compose(self) -> ComposeResult:
         with VerticalScroll():
             with Section("PLAYERS", subtitle="* online | o offline"):
+                with Horizontal(classes="inline-form"):
+                    yield Select([("Access: Open", "open"), ("Access: Whitelist", "whitelist"),
+                                  ("Access: Maintenance", "maintenance")], id="pl-access",
+                                 prompt="Access mode", allow_blank=False, value="open")
+                    yield Button("Set access", id="pl-access-set")
                 yield CopyTable(id="pl-table", cursor_type="row", zebra_stripes=True)
                 yield Static("", id="pl-hint", classes="hint")
             with Section("SELECTED PLAYER", subtitle="pick a row above, or type a name"):
                 with Horizontal(classes="inline-form"):
                     yield Input(placeholder="Player name (or pick a row above)", id="pl-name")
                     yield Input(placeholder="Reason (kick/ban, optional)", id="pl-reason")
+                    yield Input(placeholder="Ban length: 3d, 12h (empty = for good)", id="pl-length")
                 with Horizontal(classes="buttons"):
                     yield Button("Whitelist +", id="pl-wl-add", variant="success")
                     yield Button("Whitelist -", id="pl-wl-remove")
                     yield Button("Make op", id="pl-op")
                     yield Button("Remove op", id="pl-deop")
+                    yield Button("Reset password", id="pl-pass")
+                with Horizontal(classes="buttons"):
                     yield Button("Kick", id="pl-kick", variant="warning")
                     yield Button("Ban", id="pl-ban", variant="error")
+                    yield Button("Ban IP", id="pl-ban-ip", variant="error")
                     yield Button("Unban", id="pl-unban")
-                    yield Button("Reset password", id="pl-pass")
                 with Horizontal(classes="buttons"):
                     yield Button("Details", id="pl-details", variant="primary")
                     yield Button("Latency", id="pl-latency")
                     yield Button("Bans...", id="pl-bans")
+                    yield Button("Blocklist...", id="pl-blocklist")
                     yield Button("Whitelist everyone online", id="pl-wl-online")
             with Section("CHAT", subtitle="talk to players from here"):
                 with Horizontal(classes="inline-form"):
@@ -731,8 +821,14 @@ class PlayersPane(Pane):
                       "yes" if r["op"] else "", "yes" if r["whitelisted"] else "",
                       Text("yes", style="red") if r["banned"] else "", r["last_left"] or "", key=n)
         hint = "Online players are marked *." if roster else "No players yet. Add one by name below."
-        if self.server and self.server.prop("white-list") == "true":
-            hint += " Whitelist is ON: only listed players can join."
+        if self.server:
+            try:
+                from .. import moderation
+                self.query_one("#pl-access", Select).value = moderation.access_mode(self.server)
+            except Exception:
+                pass
+            if self.server.prop("white-list") == "true":
+                hint += " Whitelist is ON: only listed players can join."
         self.query_one("#pl-hint", Static).update(hint)
 
     def on_data_table_row_highlighted(self, event: CopyTable.RowHighlighted):
@@ -845,12 +941,14 @@ class ModsPane(Pane):
                 with Horizontal(classes="buttons"):
                     yield Button("Check updates", id="mods-check")
                     yield Button("Update all", id="mods-update", variant="primary")
-                    yield Button("Pin / unpin", id="mods-pin")
-                    yield Button("Remove", id="mods-remove", variant="error")
+                    yield Button("Switch off/on", id="mods-toggle")
+                    yield Button("Undo change", id="mods-undo")
                     yield Button("Open config", id="mods-config")
                 with Horizontal(classes="buttons"):
-                    yield Button("Find problems", id="mods-doctor")
-                    yield Button("Fix problems", id="mods-fix")
+                    yield Button("Pin / unpin", id="mods-pin")
+                    yield Button("Remove", id="mods-remove", variant="error")
+                    yield Button("Find problems", id="mods-doctor", variant="primary")
+                    yield Button("Fix problems", id="mods-fix", variant="warning")
                     yield Button("Explain (local AI)", id="mods-explain")
                 hint = Static("", id="mods-hint", classes="hint")
                 hint.display = False
@@ -861,6 +959,10 @@ class ModsPane(Pane):
                     yield Input(placeholder="Search, e.g. 'chunk pregen', 'backups', 'voice chat'", id="mods-query")
                     yield Button("Search", id="mods-search")
                     yield Button("Install selected", id="mods-install", variant="success")
+                with Horizontal(classes="inline-form"):
+                    from .. import mods
+                    yield Select([(f"Preset: {p}", p) for p in mods.PRESETS], prompt="Add preset...", id="mods-preset", allow_blank=True)
+                    yield Button("Install preset", id="mods-preset-add")
                 yield CopyTable(id="mods-results", cursor_type="row", zebra_stripes=True)
             with Section("ADD MODS | from a file", id="mods-sec-file", kind="file",
                          subtitle="CurseForge, GitHub or your own build"):
@@ -906,7 +1008,7 @@ class ModsPane(Pane):
         self.query_one("#mods-sec-file").border_title = f"ADD {word} | from a file"
         self.fill_datapacks()
 
-    def fill(self, entries, manual, updates=None):
+    def fill(self, entries, manual, updates=None, disabled=None):
         t = self.query_one("#mods-table", CopyTable)
         t.clear()
         updates = updates or {}
@@ -918,6 +1020,9 @@ class ModsPane(Pane):
                       key=e.slug)
         for f in manual:
             t.add_row(f, Text("manual jar", style="grey50"), "", "", "", key=f)
+        for f in (disabled or []):
+            base = f.removesuffix(".disabled")
+            t.add_row(Text(base, style="strike grey50"), Text("off", style="yellow"), "", "", "", key=f"disabled:{f}")
         hint = self.query_one("#mods-hint", Static)
         text = "Changes apply after a restart." if self.server and self.server.up() else ""
         hint.update(text)

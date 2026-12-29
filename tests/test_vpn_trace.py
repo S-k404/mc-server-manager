@@ -386,7 +386,7 @@ def test_cli_vpn_mtu_shows_and_sets(monkeypatch):
 @pytest.fixture
 def recreated(monkeypatch):
     calls = []
-    monkeypatch.setattr(vpn, "start", lambda wait=True, patience=120: calls.append("start"))
+    monkeypatch.setattr(vpn, "start", lambda wait=True, patience=120, refresh=True: calls.append("start" if not refresh else "start+pull"))
     monkeypatch.setattr(vpn, "_stuck", {"since": None, "restarted": -10_000.0})
     return calls
 

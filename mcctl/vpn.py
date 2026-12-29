@@ -5,7 +5,8 @@ it to one server's port. Friends join `<VPN exit IP>:<forwarded port>`. Only thi
 itself stays off it and LAN play keeps working.
 
 Containers (both `--restart unless-stopped`):
-  minecraft-vpn      gluetun, WireGuard to ProtonVPN; key + country in tunnel/vpn.env. Port forwarding is on, and
+  minecraft-vpn      gluetun, WireGuard (or OpenVPN over TCP, see `setup_openvpn`) to ProtonVPN; credentials + country in tunnel/vpn.env.
+                     Port forwarding is on, and
                      gluetun redirects the (random) forwarded port to the server's own port inside the container.
   minecraft-forward  socat inside the VPN's network: <server port> -> the same port on the Mac. Because gluetun does
                      the redirect, this never has to follow the forwarded port when Proton hands out a new one.
@@ -28,7 +29,8 @@ import time
 
 from . import container as dk
 from .atomic import write_atomic, write_json_atomic
-from .core import TUNNEL_DIR, Fail, all_servers, default_server_name, die, info, ok, port_open, save_setting, setting, warn
+from .core import ROOT, TUNNEL_DIR, Fail, all_servers, batch_finish, batch_start, batch_update, default_server_name, die, info, ok, port_open, save_setting, setting, warn
+from .redact import redact
 
 VPN = "minecraft-vpn"
 FORWARD = "minecraft-forward"
@@ -38,6 +40,7 @@ ENV_FILE = TUNNEL_DIR / "vpn.env"
 CACHE_FILE = TUNNEL_DIR / "public.json"
 CACHE_SECONDS = 90
 PROXY_FILE = TUNNEL_DIR / "proxy.env"
+FAILED_LOG = ROOT / "logs" / "vpn-failed.log"      # last lines of a VPN that never got healthy: the container is removed, its own log goes with it
 PROXY_HOST, PROXY_PORT, PROXY_USER = "127.0.0.1", 8888, "mc"
 IMAGE_VPN = "ghcr.io/qdm12/gluetun:v3"
 IMAGE_FORWARD = "alpine/socat:latest"
@@ -50,8 +53,20 @@ NEED_NATPMP = ("Proton gave no forwarded port. Port forwarding needs a paid plan
 
 
 # ---------- config ----------
+CREDENTIAL_KEYS = ("VPN_TYPE", "WIREGUARD_PRIVATE_KEY", "OPENVPN_USER", "OPENVPN_PASSWORD", "OPENVPN_PROTOCOL")
+
+
 def configured():
-    return ENV_FILE.exists() and "WIREGUARD_PRIVATE_KEY=" in ENV_FILE.read_text(encoding="utf-8", errors="replace")
+    try:
+        text = ENV_FILE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "WIREGUARD_PRIVATE_KEY=" in text or ("OPENVPN_USER=" in text and "OPENVPN_PASSWORD=" in text)
+
+
+def transport():
+    """'openvpn' (over TCP: gets through firewalls that drop WireGuard's UDP) or 'wireguard', from tunnel/vpn.env."""
+    return "openvpn" if _env_values().get("VPN_TYPE") == "openvpn" else "wireguard"
 
 
 def enabled():
@@ -98,9 +113,15 @@ def _pick(value, saved, what):
     return None if str(value).strip().lower() in ("", "any") else _clean_place(value, what)
 
 
-def _write_env(private_key, country, city):
-    body = ("VPN_SERVICE_PROVIDER=protonvpn\nVPN_TYPE=wireguard\n"
-            f"WIREGUARD_PRIVATE_KEY={private_key}\n"
+def _credentials():
+    """The saved login lines of tunnel/vpn.env (transport, key or user + password), so a change of place keeps them."""
+    env = _env_values()
+    return {k: env[k] for k in CREDENTIAL_KEYS if k in env}
+
+
+def _write_env(creds, country, city):
+    body = ("VPN_SERVICE_PROVIDER=protonvpn\n"
+            + "".join(f"{k}={v}\n" for k, v in creds.items())
             + (f"SERVER_COUNTRIES={country}\n" if country else "")
             + (f"SERVER_CITIES={city}\n" if city else ""))
     TUNNEL_DIR.mkdir(exist_ok=True)
@@ -116,7 +137,7 @@ def setup(private_key, country=None, city=None):
         die("That doesn't look like a WireGuard private key (44 characters ending in '=').")
     saved_country, saved_city = place()
     country, city = _pick(country, saved_country, "country"), _pick(city, saved_city, "city")
-    _write_env(private_key, country, city)
+    _write_env({"VPN_TYPE": "wireguard", "WIREGUARD_PRIVATE_KEY": private_key}, country, city)
     save_setting("tunnel", "docker")
     ok(f"Saved tunnel/vpn.env (exit: {describe_place(country, city)}). Start it: mc vpn start")
     if not country:
@@ -125,16 +146,38 @@ def setup(private_key, country=None, city=None):
          "(paid Proton plan).")
 
 
+def setup_openvpn(user, password, country=None, city=None):
+    """Like `setup`, but the container connects with OpenVPN over TCP instead of WireGuard. A managed Wi-Fi often drops WireGuard's
+    UDP (the tunnel never comes up unless this Mac's own VPN carries it) but lets TCP through, so this works with this Mac off Proton.
+    `user` and `password` are Proton's OpenVPN login (account.proton.me -> VPN -> OpenVPN / IKEv2), not the account's own; Proton
+    forwards a port only when the user name ends in `+pmp`, which is added."""
+    user, password = user.strip(), password.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._@~+-]{1,100}", user):
+        die("That doesn't look like a Proton OpenVPN user name (letters and digits; find it at account.proton.me -> VPN -> OpenVPN / IKEv2).")
+    if not re.fullmatch(r"[\x21-\x7e]{1,100}", password):
+        die("That doesn't look like a Proton OpenVPN password (printable characters, no spaces).")
+    if "+pmp" not in user:
+        user += "+pmp"
+    saved_country, saved_city = place()
+    country, city = _pick(country, saved_country, "country"), _pick(city, saved_city, "city")
+    _write_env({"VPN_TYPE": "openvpn", "OPENVPN_USER": user, "OPENVPN_PASSWORD": password, "OPENVPN_PROTOCOL": "tcp"}, country, city)
+    save_setting("tunnel", "docker")
+    ok(f"Saved tunnel/vpn.env for OpenVPN over TCP (exit: {describe_place(country, city)}). Start it: mc vpn start")
+    if not country:
+        info("  No exit country is chosen, so Proton picks one. Choose one near your friends for less lag: mc vpn setup --country <name>")
+    warn("Port forwarding needs a paid plan and a P2P server; the '+pmp' on the user name asks Proton for it.")
+
+
 def set_place(country=None, city=None):
     """Change the exit country and/or city without typing the key again. Applies the next time the VPN starts."""
     if not configured():
         die("No VPN set up yet. Run: mc vpn setup")
     saved_country, saved_city = place()
     country, city = _pick(country, saved_country, "country"), _pick(city, saved_city, "city")
-    key = _env_values().get("WIREGUARD_PRIVATE_KEY")
-    if not key:
+    creds = _credentials()
+    if not (creds.get("WIREGUARD_PRIVATE_KEY") or creds.get("OPENVPN_USER")):
         die("tunnel/vpn.env has no key. Run: mc vpn setup")
-    _write_env(key, country, city)
+    _write_env(creds, country, city)
     ok(f"The VPN will exit in {describe_place(country, city)}" + (" (any city)" if country and not city else "") +
        ". It applies the next time the VPN starts: mc vpn start")
     info("  Compare the lag: mc speedtest (the internet address row). A name gluetun doesn't know stops the VPN from "
@@ -189,7 +232,7 @@ def set_mtu(value):
 
 def _mtu_env():
     value = mtu()
-    return ["-e", f"WIREGUARD_MTU={value}"] if value else []
+    return ["-e", f"WIREGUARD_MTU={value}"] if value and transport() == "wireguard" else []
 
 
 def _forward_port():
@@ -208,7 +251,7 @@ def _proxy_password():
         pass
     password = secrets.token_urlsafe(18)                  # letters, digits, - and _ : safe in env files and proxy URLs
     TUNNEL_DIR.mkdir(exist_ok=True)
-    write_atomic(PROXY_FILE, f"HTTPPROXY_USER={PROXY_USER}\nHTTPPROXY_PASSWORD={password}\n", mode=0o600)
+    write_atomic(PROXY_FILE, f"HTTPPROXY_USER={PROXY_USER}\nHTTPPROXY_PASSWORD={password}\n", mode=0o600)    # never half a file
     return password
 
 
@@ -267,7 +310,30 @@ def _remove_all():
         dk.remove(name)
 
 
-def start(wait=True, patience=120):
+def _call_with_tick(fn, *args, on_tick=None, **kwargs):
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+        if "on_tick" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kwargs["on_tick"] = on_tick
+    except Exception:
+        pass
+    return fn(*args, **kwargs)
+
+
+def _call_with_step(fn, *args, on_step=None, **kwargs):
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+        if "on_step" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kwargs["on_step"] = on_step
+    except Exception:
+        pass
+    return fn(*args, **kwargs)
+
+
+def start(wait=True, patience=120, refresh=True):
+    """Bring the VPN stack up. `refresh=False` (the agent's repairs) never pulls a newer image: a repair must work offline."""
     dk.require()
     if not configured():
         die("No VPN set up yet. Get a WireGuard private key from your Proton account "
@@ -278,42 +344,102 @@ def start(wait=True, patience=120):
         info("No exit country is chosen, so Proton picks one, which can be far from your friends. "
              "Choose one near them for less lag: mc vpn setup --country <name>")
     dk.ensure_network()
-    for image in (IMAGE_VPN, IMAGE_FORWARD):
-        dk.pull(image, say=ok)
-    dk.refresh(IMAGE_VPN, say=warn)     # an old cached gluetun ignores VPN_PORT_FORWARDING_LISTENING_PORT
-    _remove_all()
-    ip = dk.host_gateway_ip()
-    _proxy_password()
+
+    total_steps = 5 if wait else 3
+    batch_active = False
+    if hasattr(batch_start, "__call__"):
+        res = batch_start("Starting Proton VPN", total=total_steps, status="Checking Docker & images...")
+        batch_active = res is not None
+
     try:
-        dk.run("--name", VPN, "--restart", "unless-stopped", "--network", dk.NETWORK,
-               "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
-               "--tmpfs", "/tmp/gluetun",      # gluetun writes the forwarded port here; the image's own dir isn't writable
-               "--device", "/dev/net/tun", "--env-file", str(ENV_FILE), "--env-file", str(PROXY_FILE),
-               "-e", f"FIREWALL_OUTBOUND_SUBNETS={ip}/32",
-               "-e", "VPN_PORT_FORWARDING=on", "-e", "PORT_FORWARD_ONLY=on",
-               "-e", f"VPN_PORT_FORWARDING_LISTENING_PORT={_forward_port()}",
-               "-e", "HTTPPROXY=on", "-e", "HTTPPROXY_STEALTH=on", *_mtu_env(),
-               "-p", f"{PROXY_HOST}:{PROXY_PORT}:{PROXY_PORT}",      # the launcher's sign-in proxy: this Mac only
-               IMAGE_VPN)
-    except Fail as e:
-        if "8888" in str(e) or "already allocated" in str(e):
-            die(f"Port {PROXY_PORT} on this Mac is already in use, so the sign-in proxy can't start. Close whatever "
-                f"uses it (lsof -i :{PROXY_PORT}) and run: mc vpn start")
-        raise
-    if wait and not _wait_healthy(VPN, patience):
-        tail = dk.docker("logs", "--tail", "6", VPN)
-        lines = (tail.stdout + tail.stderr).strip().splitlines()[-4:]
-        dk.remove(VPN)  # don't leave a failing container retrying in the background
-        waited = f"{patience // 60} minutes" if patience % 60 == 0 else f"{patience} seconds"
-        die(f"The VPN didn't come up within {waited}:\n  " + "\n  ".join(lines) +
-            "\nCheck the key, country and city in tunnel/vpn.env (mc vpn logs vpn). Needs a paid plan with P2P servers there.")
-    _start_dependents(ip)
-    save_setting("vpn_desired", True)
-    ok("VPN running in Docker. Mac traffic is NOT going through the VPN.")
-    proxy = proxy_info()
-    ok(f"Launcher sign-in proxy: {proxy['host']}:{proxy['port']}  (settings for Prism: mc vpn proxy)")
-    if wait:
-        _report_address()
+        for image in (IMAGE_VPN, IMAGE_FORWARD):
+            if batch_active:
+                batch_update(status=f"Checking Docker image {image}...")
+            dk.pull(image, say=ok)
+        if refresh:
+            if batch_active:
+                batch_update(status="Checking for updated VPN image...")
+            dk.refresh(IMAGE_VPN, say=warn)     # an old cached gluetun ignores VPN_PORT_FORWARDING_LISTENING_PORT
+        save_setting("vpn_desired", True)
+        _remove_all()
+        ip = dk.host_gateway_ip()
+        _proxy_password()
+        if batch_active:
+            batch_update(completed=1, status="Launching VPN container...")
+        try:
+            dk.run("--name", VPN, "--restart", "unless-stopped", "--network", dk.NETWORK,
+                   "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
+                   "--tmpfs", "/tmp/gluetun",      # gluetun writes the forwarded port here; the image's own dir isn't writable
+                   "--device", "/dev/net/tun", "--env-file", str(ENV_FILE), "--env-file", str(PROXY_FILE),
+                   "-e", f"FIREWALL_OUTBOUND_SUBNETS={ip}/32",
+                   "-e", "VPN_PORT_FORWARDING=on", "-e", "PORT_FORWARD_ONLY=on",
+                   "-e", f"VPN_PORT_FORWARDING_LISTENING_PORT={_forward_port()}",
+                   "-e", "HTTPPROXY=on", "-e", "HTTPPROXY_STEALTH=on", *_mtu_env(),
+                   "-p", f"{PROXY_HOST}:{PROXY_PORT}:{PROXY_PORT}",      # the launcher's sign-in proxy: this Mac only
+                   IMAGE_VPN)
+        except Fail as e:
+            if batch_active:
+                batch_finish(status="Failed to run VPN container")
+            if "8888" in str(e) or "already allocated" in str(e):
+                die(f"Port {PROXY_PORT} on this Mac is already in use, so the sign-in proxy can't start. Close whatever "
+                    f"uses it (lsof -i :{PROXY_PORT}) and run: mc vpn start")
+            raise
+
+        if batch_active:
+            batch_update(completed=2, status="Waiting for VPN tunnel to connect...")
+
+        def _health_tick(elapsed, limit):
+            if batch_active:
+                batch_update(status=f"Connecting VPN tunnel ({elapsed}s / {limit}s)...")
+
+        if wait and not _call_with_tick(_wait_healthy, VPN, patience, on_tick=_health_tick):
+            if batch_active:
+                batch_finish(status="VPN tunnel failed to connect")
+            lines = _keep_failed_log().splitlines()[-4:]
+            dk.remove(VPN)  # don't leave a failing container retrying in the background
+            waited = f"{patience // 60} minutes" if patience % 60 == 0 else f"{patience} seconds"
+            from . import platform
+            if not platform.vpn_active():
+                die(f"The VPN didn't come up within {waited}:\n  " + "\n  ".join(lines) +
+                    "\nThe container was removed so it doesn't keep retrying; its log is kept (mc vpn logs vpn)."
+                    "\nThis Mac's own VPN is off. On a managed network or firewall (e.g. university or corporate Wi-Fi), "
+                    "plain WireGuard UDP is blocked. Turn on Proton VPN on this Mac (enable 'Allow LAN connections' in its settings), "
+                    "then run: mc vpn start"
+                    + ("\nOr use OpenVPN over TCP instead (this Mac needs no Proton): mc vpn setup --openvpn"
+                       if transport() == "wireguard" else ""))
+            die(f"The VPN didn't come up within {waited}:\n  " + "\n  ".join(lines) +
+                "\nThe container was removed so it doesn't keep retrying; its log is kept (mc vpn logs vpn)."
+                "\nCheck the key, country and city in tunnel/vpn.env. Needs a paid plan with P2P servers there."
+                + ("\nOn a managed Wi-Fi that drops WireGuard, use OpenVPN over TCP instead (this Mac needs no Proton): mc vpn setup --openvpn"
+                   if transport() == "wireguard" else ""))
+        if batch_active:
+            batch_update(completed=3, status="Starting port forwarder container...")
+        _start_dependents(ip)
+        FAILED_LOG.unlink(missing_ok=True)
+        from . import menubar                                    # the menu bar icon (macOS) shows up with the VPN as well as with a server
+        menubar.ensure_running()
+        ok("VPN running in Docker. Mac traffic is NOT going through the VPN.")
+        proxy = proxy_info()
+        ok(f"Launcher sign-in proxy: {proxy['host']}:{proxy['port']}  (settings for Prism: mc vpn proxy)")
+        if wait:
+            if batch_active:
+                batch_update(completed=4, status="Waiting for forwarded port from Proton...")
+
+            def _addr_tick(elapsed, limit):
+                if batch_active:
+                    batch_update(status=f"Waiting for forwarded port ({elapsed}s / {limit}s)...")
+
+            _call_with_tick(_report_address, on_tick=_addr_tick)
+            if batch_active:
+                batch_update(completed=5, status="VPN ready")
+                batch_finish(status="VPN ready")
+        else:
+            if batch_active:
+                batch_update(completed=3, status="VPN running")
+                batch_finish(status="VPN running")
+    finally:
+        if batch_active:
+            batch_finish()
 
 
 def server_down_note():
@@ -325,8 +451,8 @@ def server_down_note():
     return None
 
 
-def _report_address():
-    for _ in range(30):
+def _report_address(on_tick=None):
+    for elapsed in range(30):
         port = forwarded_port()
         if port:
             if _forwarder_port() != str(port) or _forwarder_udp() != str(_voice_target() or ""):
@@ -339,6 +465,8 @@ def _report_address():
                     warn(note)
                 return
             return warn(NO_IP)
+        if on_tick:
+            on_tick(elapsed + 1, 30)
         time.sleep(1)
     warn(NEED_NATPMP)
 
@@ -363,32 +491,118 @@ def _forwarder_port():
     return None if dep is None else (dep.get("Config", {}).get("Labels") or {}).get("mc.forwarded", "")
 
 
-def _wait_healthy(name, seconds):
-    for _ in range(seconds):
-        h = dk.health(name)
-        if h == "healthy":
+def _keep_failed_log():
+    """Save the VPN container's last lines to logs/vpn-failed.log (secrets and addresses removed) and return them: the caller
+    is about to remove the container, and with it the only record of why the tunnel never came up."""
+    r = dk.docker("logs", "--tail", "200", VPN, timeout=20)
+    text = redact(re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout + r.stderr).strip()))
+    try:
+        FAILED_LOG.parent.mkdir(exist_ok=True)
+        write_atomic(FAILED_LOG, f"{time.strftime('%Y-%m-%dT%H:%M:%S')} | the VPN did not become healthy and was removed\n{text}\n")
+    except OSError:
+        pass
+    return text
+
+
+def _wait_healthy(name, seconds, on_tick=None):
+    gone = 0
+    for elapsed in range(seconds):
+        if dk.health(name) == "healthy":
             return True
-        if dk.state(name) in ("exited", "dead", "missing"):
+        # One unanswered `docker inspect` (Docker Desktop is busy while the tunnel comes up) reads as 'missing', and the caller
+        # removes the container when this returns False: only a container that is still gone after three looks counts.
+        gone = gone + 1 if dk.state(name) in ("exited", "dead", "missing") else 0
+        if gone >= 3:
             return False
+        if on_tick:
+            on_tick(elapsed + 1, seconds)
         time.sleep(1)
     return False
 
 
-def stop():
-    dk.require()
-    save_setting("vpn_desired", False)
-    _remove_all()
-    CACHE_FILE.unlink(missing_ok=True)
-    ok("VPN stopped.")
+def stop(stop_all=False):
+    """Stop the VPN stack, and optionally all running Minecraft servers/worlds."""
+    servers_to_stop = [s for s in all_servers() if s.up()] if stop_all else []
+    for s in [x for x in servers_to_stop if x.owner() == "mcserve"]:
+        servers_to_stop.remove(s)
+        info(f"Skipped '{s.name}': it is running under mcserve; stop it from the mcserve portal.")
+    containers_to_stop = [name for name in (*reversed(STACK), *LEGACY)]
+    total_steps = len(servers_to_stop) + len(containers_to_stop)
+
+    batch_active = False
+    if total_steps > 0 and hasattr(batch_start, "__call__"):
+        res = batch_start("Stopping VPN", total=total_steps, status="Stopping services...")
+        batch_active = res is not None
+
+    try:
+        if stop_all:
+            from . import servers
+            stopped_worlds = []
+            for s in servers_to_stop:
+                if batch_active:
+                    batch_update(status=f"Stopping server '{s.name}'...")
+                try:
+                    servers.stop(s)
+                    stopped_worlds.append(s.name)
+                except Exception as e:
+                    warn(f"Could not stop server '{s.name}': {e}")
+                if batch_active:
+                    batch_update(advance=1)
+            if stopped_worlds:
+                ok(f"Stopped {len(stopped_worlds)} world(s): {', '.join(stopped_worlds)}.")
+            else:
+                info("No Minecraft worlds were running.")
+
+        save_setting("vpn_desired", False)
+        CACHE_FILE.unlink(missing_ok=True)
+
+        if not dk.available():
+            if stop_all:
+                warn("Docker is not running, so VPN containers could not be checked or removed.")
+                ok("VPN stopped and disabled.")
+                return
+            die("Docker isn't running. Start Docker Desktop and try again.")
+
+        stopped_containers = []
+        for name in containers_to_stop:
+            if batch_active:
+                batch_update(status=f"Stopping container '{name}'...")
+            if dk.state(name) != "missing":
+                dk.remove(name)
+                stopped_containers.append(name)
+            if batch_active:
+                batch_update(advance=1)
+
+        if stopped_containers:
+            for c in stopped_containers:
+                ok(f"Stopped and removed Docker container '{c}'.")
+        else:
+            info("No VPN Docker containers were running.")
+
+        ok("VPN stopped.")
+        if batch_active:
+            batch_finish(status="VPN stopped")
+    finally:
+        if batch_active:
+            batch_finish(status="VPN stopped")
 
 
-def heal():
-    """Bring the stack back after a Docker/Mac restart. Called by the agent; a no-op when it's healthy or off."""
+def heal(now=None):
+    """Bring the stack back after a Docker/Mac restart. Called by the agent; a no-op when it's healthy or off. Never pulls an image
+    (a repair must work offline), never recreates the VPN more than once per RESTART_COOLDOWN (every recreation changes the
+    address) and leaves a container that Docker is already restarting alone."""
     if not (enabled() and configured() and setting("vpn_desired") and dk.available()):
         return None
     vpn = dk.inspect(VPN)
-    if vpn is None or vpn["State"]["Status"] != "running":
-        start(wait=False)
+    status = vpn["State"]["Status"] if vpn else None
+    if status in ("restarting", "created"):
+        return None                     # Docker is bringing it back (its restart policy): recreating it now would only change the address
+    if status != "running":
+        now = time.monotonic() if now is None else now
+        if now - _stuck["restarted"] < RESTART_COOLDOWN:
+            return None                 # recreated a moment ago, and every recreation changes the address
+        _stuck.update(since=None, restarted=now)
+        start(wait=False, refresh=False)
         return "restarted the VPN stack"
     # The forwarder shares the VPN's network and breaks when it's recreated; restart it if it's older than the VPN.
     dep = dk.inspect(FORWARD)
@@ -404,7 +618,7 @@ def heal():
 
 STUCK_AFTER = 180        # seconds a VPN may stay unhealthy, or without a forwarded port, before it is recreated
 RESTART_COOLDOWN = 300   # and it is never recreated more often than this (every restart changes the address)
-_stuck = {"since": None, "restarted": 0.0}
+_stuck = {"since": None, "restarted": float("-inf")}     # never: monotonic() is small just after boot, so 0.0 would mean "just now"
 
 
 def _restart_if_stuck(health, port, now=None):
@@ -419,7 +633,7 @@ def _restart_if_stuck(health, port, now=None):
     if now - _stuck["since"] < STUCK_AFTER or now - _stuck["restarted"] < RESTART_COOLDOWN:
         return None
     _stuck.update(since=None, restarted=now)
-    start(wait=False)
+    start(wait=False, refresh=False)
     return f"recreated the VPN (it stayed {problem} for {STUCK_AFTER // 60} minutes)"
 
 
@@ -428,7 +642,7 @@ def forwarded_port():
     """The port Proton forwarded to the VPN container, or None (not forwarded yet / not supported by this key)."""
     if dk.state(VPN) != "running":
         return None
-    r = dk.docker("exec", VPN, "cat", PORT_FILE)
+    r = dk.docker("exec", VPN, "cat", PORT_FILE, timeout=10)      # a Docker that lags must not hold `mc vpn` and the dashboard for a minute
     if r.returncode == 0 and r.stdout.strip().isdigit():
         return int(r.stdout.strip())
     found = re.findall(r"port forwarded is (\d+)", logs(VPN, 200))
@@ -544,15 +758,38 @@ def last_latency(address=None):
     return {"ms": ms, "age": max(0.0, age)}
 
 
+def _not_running(name):
+    """One plain sentence for a container that doesn't exist, instead of Docker's 'No such container'."""
+    if name != FORWARD:
+        try:
+            kept = FAILED_LOG.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            kept = ""
+        return ("The VPN isn't running. Start it: mc vpn start"
+                + (f"\n\nIt was removed because it never became healthy. Its last log (logs/vpn-failed.log):\n{kept}" if kept else ""))
+    if dk.state(VPN) != "running":
+        return "The forwarder isn't running: it starts together with the VPN. Start the VPN: mc vpn start"
+    health = dk.health(VPN)
+    if health == "healthy":
+        return ("The forwarder isn't running, although the VPN is. The agent starts it again within a minute; "
+                "to do it now: mc vpn start")
+    return (f"The forwarder isn't running yet: it is started once the VPN is healthy (the VPN is '{health}' now). "
+            "Give it a minute; the VPN's own log: mc vpn logs vpn")
+
+
 def logs(name=VPN, lines=40):
-    r = dk.docker("logs", "--tail", str(lines), name)
+    if dk.inspect(name, fresh=True) is None and dk.available():
+        return _not_running(name)
+    r = dk.docker("logs", "--tail", str(lines), name, timeout=20)
     return (r.stdout + r.stderr).strip()
 
 
 def forward_clues(lines=400, keep=4):
     """The last few gluetun log lines about port forwarding: what it did, or why Proton gave no port."""
     text = re.sub(r"\x1b\[[0-9;]*m", "", logs(VPN, lines))
-    hits = [ln.strip() for ln in text.splitlines() if re.search(r"port.?forward|nat-?pmp|\bpmp\b", ln, re.I)]
+    hits = [ln.strip() for ln in text.splitlines()
+            if not ln.strip().startswith(("|", "├", "└", "│", "+"))
+            and re.search(r"port.?forward|nat-?pmp|\bpmp\b", ln, re.I)]
     return [h[:220].encode("ascii", "replace").decode() for h in hits[-keep:]]
 
 
@@ -666,7 +903,7 @@ def _voice_steps(add, server, port, filt):
             f"look for 'voicechat' lines in the log: mc -s {server.name} logs")
 
 
-def trace():
+def trace(on_step=None):
     """Walk the whole way a friend's connection takes (VPN -> Proton's forwarded port -> gluetun's redirect -> the forwarder ->
     Docker's host gateway -> the server -> this Mac's own test) and report every hop. Returns [Step]; the first
     failing step is where it stops. Nothing here changes anything."""
@@ -675,6 +912,8 @@ def trace():
 
     def add(ok, what, detail="", fix=""):
         steps.append(Step(ok, what, detail, fix))
+        if on_step:
+            on_step(what)
         return ok
 
     if not add(dk.available(), "Docker answers", fix="open Docker Desktop and wait for the whale icon to settle"):
@@ -695,7 +934,8 @@ def trace():
             f"mc vpn mtu {NESTED_MTU}, then mc vpn start")
     add(bool(st.get("exit_ip")), "Traffic passes through the tunnel",
         st.get("exit") or "the container could not look up its own exit address and gluetun logged none",
-        "mc vpn logs vpn  (a managed Wi-Fi often blocks the container's plain WireGuard: it works inside this Mac's own VPN)")
+        "mc vpn logs vpn  (a managed Wi-Fi often blocks the container's WireGuard: it works inside this Mac's own VPN"
+        + ("; or switch the container to OpenVPN over TCP: mc vpn setup --openvpn)" if transport() == "wireguard" else ")"))
     port, local = st.get("port"), _forward_port()
     if not add(bool(port), "Proton gave a forwarded port",
                str(port) if port else "none. gluetun said: " + (" | ".join(forward_clues()) or "nothing about port forwarding"),
@@ -777,13 +1017,13 @@ def trace():
     return steps
 
 
-def fix(start_servers=False, say=info):
+def fix(start_servers=False, say=info, on_step=None):
     """Run trace(), repair what can be repaired from here and run it again, up to three rounds. Returns (steps, actions).
     It recreates the VPN stack when the tunnel, the port, the redirect or the forwarder is bad, and starts the server the address
     leads to only when `start_servers` says so (a stopped server may be stopped on purpose). It never changes another app's settings."""
     from . import servers
     actions = []
-    steps = trace()
+    steps = _call_with_step(trace, on_step=on_step)
     for _ in range(3):
         bad = [st for st in steps if st.ok is False and not st.what.startswith("Joining")]
         if not bad or bad[0].what in ("Docker answers", "VPN key saved"):
@@ -817,7 +1057,7 @@ def fix(start_servers=False, say=info):
                 actions.append(f"could not recreate the VPN: {e}")
                 break
             actions.append("recreated the VPN")
-        steps = trace()
+        steps = _call_with_step(trace, on_step=on_step)
     return steps, actions
 
 
@@ -827,5 +1067,7 @@ def fix_hint(steps):
     tunnel = ("VPN connected", "Traffic passes", "Proton gave")
     if any(st.ok is False and st.what.startswith(tunnel) for st in steps) and not platform.vpn_active():
         return ("The container's tunnel can't connect. On a managed network or firewall it only can while this Mac's own Proton VPN is on, "
-                "because that VPN's Stealth protocol gets through. Turn it on and run: mc vpn fix")
+                "because that VPN's Stealth protocol gets through. Turn it on and run: mc vpn fix"
+                + (". To keep this Mac off Proton, switch the container to OpenVPN over TCP, which firewalls rarely block: mc vpn setup --openvpn"
+                   if transport() == "wireguard" else ""))
     return ""

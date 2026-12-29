@@ -5,6 +5,8 @@ One container, `minecraft-llm`, published on this Mac's loopback only (127.0.0.1
 Ollama unloads the model from memory by itself a few minutes after the last question, so it costs almost nothing while idle.
 Ollama checks every model layer by its sha256 when pulling. mc only ever sends it text and shows what comes back as plain text.
 Model names are Ollama's (`ollama.com/library`); `mc llm model <name>` changes the one in use.
+It calls urllib directly instead of core.http on purpose: the model is on localhost, a slow answer is normal, and a retry would
+send the same question twice.
 """
 import json
 import urllib.error

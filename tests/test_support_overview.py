@@ -1,6 +1,6 @@
 """Diagnostics redaction and the redesigned Overview (tiles, alert banner, events, all-servers table)."""
 import asyncio
-
+from pathlib import Path
 
 from mcctl import agent, events, support
 from mcctl.tui import app as tui
@@ -25,7 +25,7 @@ def test_support_bundle_strips_secrets(make_server, monkeypatch):
 
 def test_redact_keeps_normal_text():
     assert support.redact("Steve joined the game") == "Steve joined the game"
-    assert "~" in support.redact(str(support.Path.home()) + "/x")
+    assert "~" in support.redact(str(Path.home()) + "/x")
 
 
 def test_overview_shows_tiles_events_alerts_and_the_fleet(make_server):

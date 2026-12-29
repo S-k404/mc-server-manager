@@ -29,6 +29,8 @@ class StatusBar(Static):
         t.append(f"{server.name} ", style="bold")
         t.append(state.upper(), style=STATE_STYLE.get(state, "white"))
         t.append(f"  {server.label} | {inst.runtime} | :{server.port}", style="grey62")
+        if st and getattr(st, "managed_by", None):
+            t.append(f" | managed by {st.managed_by}", style="yellow")
         if st and state == "running":
             t.append(f"  │  {len(st.players)}/{st.max_players or '?'} players", style="cyan")
             if st.tps is not None:
@@ -89,13 +91,21 @@ class GamePane(Pane):
     def compose(self) -> ComposeResult:
         with VerticalScroll():
             yield Static(id="gm-info", classes="card")
-            with Section("WORLD", subtitle="time, weather, border"):
+            with Section("WORLD & ACTIONS", subtitle="time, weather, world control, border"):
                 with Horizontal(classes="buttons"):
-                    for label, bid in (("Day", "day"), ("Noon", "noon"), ("Night", "night"), ("Midnight", "midnight")):
-                        yield Button(label, id=f"gm-time-{bid}")
-                    for label, bid in (("Clear", "clear"), ("Rain", "rain"), ("Thunder", "thunder")):
-                        yield Button(label, id=f"gm-weather-{bid}")
-                    yield Button("Save world", id="gm-save")
+                    yield Button("Day", id="gm-act-day")
+                    yield Button("Noon", id="gm-time-noon")
+                    yield Button("Night", id="gm-act-night")
+                    yield Button("Midnight", id="gm-time-midnight")
+                    yield Button("Clear", id="gm-act-clear")
+                    yield Button("Rain", id="gm-act-rain")
+                    yield Button("Thunder", id="gm-act-thunder")
+                with Horizontal(classes="buttons"):
+                    yield Button("Save world", id="gm-act-save")
+                    yield Button("Freeze", id="gm-act-freeze")
+                    yield Button("Unfreeze", id="gm-act-unfreeze")
+                    yield Button("Count entities", id="gm-act-count-entities")
+                    yield Button("Clear items", id="gm-act-clear-items", variant="error")
                 with Horizontal(classes="inline-form"):
                     yield Input(placeholder="world border size (blocks)", id="gm-border", type="integer")
                     yield Button("Set border", id="gm-border-set")
@@ -189,6 +199,20 @@ class GamePane(Pane):
         if not bid.startswith("gm-") or self.server is None:
             return
         event.stop()
+        if bid.startswith("gm-act-"):
+            from .. import admin_actions
+            act_key = bid.removeprefix("gm-act-")
+            act = admin_actions.BY_KEY.get(act_key)
+            if act:
+                def do_act():
+                    self.run(act.label, lambda s: act.run(s, {}))
+                if act.danger:
+                    from .modals import Confirm
+                    self.app.push_screen(Confirm(f"Run {act.label}?\n{act.danger}", "Run", danger=True),
+                                         lambda yes: yes and do_act())
+                else:
+                    do_act()
+                return
         if bid.startswith("gm-time-"):
             return self.run(f"Time: {bid[8:]}", game.set_time, bid[8:])
         if bid.startswith("gm-weather-"):

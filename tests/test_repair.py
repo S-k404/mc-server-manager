@@ -172,3 +172,11 @@ def test_sign_in_is_probed_through_the_proxy_only_and_patiently(world, monkeypat
     monkeypatch.setattr(network, "auth_checks", fake)
     repair.run(say=lambda m: None)
     assert seen["probe_fn"] is network.patient_probe and seen["hosts"] == network.SIGNIN_HOSTS and seen["direct"] is False
+
+
+def test_when_vpn_stopped_it_is_not_recreated_or_fixed(world, monkeypatch):
+    monkeypatch.setattr(repair, "setting", lambda key, default=None: False if key == "vpn_desired" else default)
+    monkeypatch.setattr(vpn, "fix", lambda **kw: pytest.fail("VPN is stopped: must not call vpn.fix"))
+    steps = repair.run(say=lambda m: None)
+    step = next(st for st in steps if "Internet play (VPN) is stopped" in st.what)
+    assert step.ok is True and "mc vpn start" in step.detail

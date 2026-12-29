@@ -1,6 +1,7 @@
 """Docker runtime, VPN/tunnel stack, agent guard and cats. Docker itself is faked: these run offline."""
 import json
 import os
+import subprocess
 import time
 
 import pytest
@@ -113,6 +114,25 @@ def test_launch_container_mounts_same_folder_and_keeps_rcon_local(make_server, l
     assert a[-len(s.java_flags()) - 1:] == ["java", *s.java_flags()]
     assert a[a.index("--cap-drop") + 1] == "ALL" and "no-new-privileges" in a   # no Linux capabilities, can't gain any
     assert "--pids-limit" in a
+
+
+def test_launch_container_publishes_the_voice_chat_udp_port_only_with_the_mod(make_server, launched):
+    """Simple Voice Chat sends audio over UDP on its own port; Docker publishes TCP unless told otherwise."""
+    s = make_server(runtime="docker", rcon_port=25575)
+    servers.launch_container(s)
+    assert not any(str(x).endswith("/udp") for x in launched["args"])
+    launched.clear()
+    s.mods_dir.mkdir(exist_ok=True)
+    import json
+    import zipfile
+    with zipfile.ZipFile(s.mods_dir / "voicechat-fabric-2.6.24+26.3.jar", "w") as z:
+        z.writestr("fabric.mod.json", json.dumps({"schemaVersion": 1, "id": "voicechat", "version": "2.6.24"}))
+    cfg = s.dir / "config" / "voicechat"
+    cfg.mkdir(parents=True)
+    (cfg / "voicechat-server.properties").write_text("# comment\nport=24500\nvoice_host=\n")
+    servers.launch_container(s)
+    a = launched["args"]
+    assert a[a.index("24500:24500/udp") - 1] == "-p" and "25565:25565" in a        # UDP next to the usual TCP port
 
 
 def test_launch_container_no_restart_policy_without_keep_alive(make_server, launched):
@@ -283,13 +303,13 @@ def test_public_address_is_cached_briefly_and_shows_in_invites(make_server):
 
 def test_vpn_heal_is_a_noop_when_off_and_restarts_when_down(monkeypatch):
     started = []
-    monkeypatch.setattr(vpn, "start", lambda wait=True, patience=120: started.append(wait))
+    monkeypatch.setattr(vpn, "start", lambda wait=True, patience=120, refresh=True: started.append((wait, refresh)))
     monkeypatch.setattr(dk, "available", lambda: True)
     assert vpn.heal() is None and not started                      # not enabled
     vpn.setup(KEY)
     core.save_setting("vpn_desired", True)
     monkeypatch.setattr(dk, "inspect", lambda name, fresh=False: None)
-    assert vpn.heal() == "restarted the VPN stack" and started == [False]
+    assert vpn.heal() == "restarted the VPN stack" and started == [(False, False)]     # no waiting, and never a pull
     core.save_setting("vpn_desired", False)
     started.clear()
     assert vpn.heal() is None and not started                      # user stopped it on purpose
@@ -324,6 +344,35 @@ def test_vpn_heal_points_the_forwarder_at_a_new_proton_port(monkeypatch):
     assert vpn.heal() is None and redone == []
 
 
+def test_vpn_logs_explain_a_container_that_is_not_there(monkeypatch):
+    """The dashboard's VPN logs used to end with Docker's 'No such container: minecraft-forward' while the VPN was still starting."""
+    import subprocess
+    asked = []
+    monkeypatch.setattr(dk, "available", lambda: True)
+    monkeypatch.setattr(dk, "docker", lambda *args, **kw: asked.append(args) or subprocess.CompletedProcess(args, 0, "gluetun line\n", ""))
+    infos = {vpn.VPN: {"State": {"Status": "running", "Health": {"Status": "starting"}}}, vpn.FORWARD: None}
+    monkeypatch.setattr(dk, "inspect", lambda name, fresh=False: infos[name])
+
+    text = vpn.logs(vpn.FORWARD)
+    assert "No such container" not in text and "once the VPN is healthy" in text and "'starting'" in text
+    assert not asked                                                    # nothing was asked of `docker logs`
+    infos[vpn.VPN]["State"]["Health"]["Status"] = "healthy"
+    assert "although the VPN is" in vpn.logs(vpn.FORWARD)
+    infos[vpn.VPN] = None
+    assert "starts together with the VPN" in vpn.logs(vpn.FORWARD) and "isn't running. Start it" in vpn.logs(vpn.VPN)
+
+    infos[vpn.VPN] = {"State": {"Status": "running"}}
+    assert vpn.logs(vpn.VPN) == "gluetun line" and asked                # a container that exists still shows its own log
+
+
+def test_vpn_logs_show_dockers_own_error_when_docker_is_down(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(dk, "available", lambda: False)
+    monkeypatch.setattr(dk, "inspect", lambda name, fresh=False: None)      # `quiet` answers None when the daemon is away
+    monkeypatch.setattr(dk, "docker", lambda *args, **kw: subprocess.CompletedProcess(args, 1, "", "Cannot connect to the Docker daemon"))
+    assert vpn.logs(vpn.VPN) == "Cannot connect to the Docker daemon"      # not 'The VPN isn't running'
+
+
 # ---------- cats ----------
 def test_cat_is_silent_in_pipes_and_when_disabled(monkeypatch, capsys):
     console = Console(force_terminal=False)
@@ -337,10 +386,11 @@ def test_cat_is_silent_in_pipes_and_when_disabled(monkeypatch, capsys):
 
 def test_cat_prints_when_forced_and_toggles(capsys):
     console = Console(force_terminal=False, width=60)
-    for i in range(len(cat.CATS)):
-        cat.show(console, i)
+    cat.gallery(console)
+    for mood in cat.MOODS:
+        cat.show(console, (mood,))
     out = capsys.readouterr().out
-    assert "( o.o )" in out and out.count("\n") > len(cat.CATS)
+    assert "( o.o )" in out and out.count("\n") > len(cat.AVATARS) * 3
     cat.set_enabled(False)
     assert core.setting("cats") is False
 
@@ -361,3 +411,234 @@ def test_doctor_reports_the_internet_address_or_the_natpmp_hint(make_server, mon
     monkeypatch.setattr(vpn, "status", lambda: dict(base))
     bad = [c for c in network.doctor([s]) if not c.good and "forwarded port" in c.message]
     assert bad and "NAT-PMP" in bad[0].fix
+
+
+def _fake_start(monkeypatch, make_server, logs_text):
+    """vpn.start() with Docker faked: the VPN container is created, but `docker logs` returns `logs_text` and it never gets healthy."""
+    import subprocess
+    make_server("a", port=25565)
+    vpn.setup(KEY)
+    removed = []
+    monkeypatch.setattr(dk, "require", lambda: None)
+    monkeypatch.setattr(dk, "ensure_network", lambda: None)
+    monkeypatch.setattr(dk, "pull", lambda image, say=None: None)
+    monkeypatch.setattr(dk, "refresh", lambda image, say=None: None)
+    monkeypatch.setattr(dk, "remove", lambda name: removed.append(name))
+    monkeypatch.setattr(dk, "host_gateway_ip", lambda: "192.168.65.254")
+    monkeypatch.setattr(dk, "run", lambda *a: "id")
+    monkeypatch.setattr(dk, "available", lambda: True)
+    monkeypatch.setattr(dk, "docker", lambda *a, **kw: subprocess.CompletedProcess(a, 0, logs_text, ""))
+    monkeypatch.setattr(dk, "health", lambda name: "starting")
+    monkeypatch.setattr(dk, "state", lambda name: "running")
+    monkeypatch.setattr(vpn.time, "sleep", lambda s: None)
+    return removed
+
+
+def test_a_vpn_that_never_gets_healthy_is_removed_but_its_log_is_kept(make_server, monkeypatch):
+    """The container 'disappeared' and took the only record of why the tunnel never came up with it."""
+    removed = _fake_start(monkeypatch, make_server,
+                          "\x1b[32mINFO\x1b[0m [wireguard] Connecting to 203.0.113.82:51820\nWireguard setup is complete. WIREGUARD_PRIVATE_KEY=" + KEY + "\n")
+    with pytest.raises(Fail) as err:
+        vpn.start(patience=3)
+    assert vpn.VPN in removed and "its log is kept" in str(err.value) and "Wireguard setup is complete" in str(err.value)
+    kept = vpn.FAILED_LOG.read_text()
+    assert "Wireguard setup is complete" in kept and "\x1b" not in kept and "203.0.113.82" not in kept and KEY not in kept
+    monkeypatch.setattr(dk, "inspect", lambda name, fresh=False: None)        # the container is gone now ...
+    text = vpn.logs(vpn.VPN)
+    assert "never became healthy" in text and "Wireguard setup is complete" in text   # ... and the log still answers
+
+
+def test_a_successful_start_clears_the_old_failure_note(make_server, monkeypatch):
+    _fake_start(monkeypatch, make_server, "")
+    vpn.FAILED_LOG.write_text("old failure")
+    monkeypatch.setattr(dk, "health", lambda name: "healthy")
+    monkeypatch.setattr(vpn, "_start_dependents", lambda ip=None, forwarded=None: None)
+    monkeypatch.setattr(vpn, "_report_address", lambda: None)
+    vpn.start()
+    assert not vpn.FAILED_LOG.exists()
+
+
+def test_one_unanswered_inspect_does_not_condemn_a_starting_vpn(monkeypatch):
+    """`docker inspect` that times out reads as 'missing'; start() removes the container when the wait gives up."""
+    monkeypatch.setattr(vpn.time, "sleep", lambda s: None)
+    states = iter(["running", "missing", "running", "running"])            # a single hiccup
+    monkeypatch.setattr(dk, "state", lambda name: next(states))
+    health = iter(["starting", "missing", "starting", "healthy"])
+    monkeypatch.setattr(dk, "health", lambda name: next(health))
+    assert vpn._wait_healthy(vpn.VPN, 10) is True
+    monkeypatch.setattr(dk, "state", lambda name: "missing")               # really gone: three looks in a row
+    monkeypatch.setattr(dk, "health", lambda name: "missing")
+    assert vpn._wait_healthy(vpn.VPN, 10) is False
+
+
+# ---------- OpenVPN over TCP: a transport for a Wi-Fi that drops WireGuard ----------
+def test_openvpn_setup_writes_the_login_with_pmp_and_tcp(capsys, assert_owner_only):
+    vpn.setup_openvpn("proton_user", "s3cret!pass", "Netherlands", "Amsterdam")
+    text = vpn.ENV_FILE.read_text()
+    assert "VPN_TYPE=openvpn\n" in text and "OPENVPN_USER=proton_user+pmp\n" in text and "OPENVPN_PASSWORD=s3cret!pass\n" in text
+    assert "OPENVPN_PROTOCOL=tcp\n" in text and "WIREGUARD" not in text and "SERVER_CITIES=Amsterdam\n" in text
+    assert_owner_only(vpn.ENV_FILE)
+    assert vpn.configured() and vpn.enabled() and vpn.transport() == "openvpn"
+    assert "s3cret" not in capsys.readouterr().out                           # the password is never echoed
+    vpn.setup_openvpn("proton_user+pmp", "s3cret!pass")                     # a user name that already has it is left alone
+    assert "OPENVPN_USER=proton_user+pmp\n" in vpn.ENV_FILE.read_text() and "pmp+pmp" not in vpn.ENV_FILE.read_text()
+
+
+def test_openvpn_login_that_could_change_the_env_file_is_refused():
+    for user, password in [("a\nVPN_TYPE=x", "pw"), ("a b", "pw"), ("", "pw"), ("user", "pw\nOPENVPN_USER=x"), ("user", "has space"), ("user", "")]:
+        with pytest.raises(Fail):
+            vpn.setup_openvpn(user, password)
+    assert not vpn.ENV_FILE.exists() and not vpn.enabled()
+
+
+def test_changing_the_place_keeps_an_openvpn_login():
+    vpn.setup_openvpn("proton_user", "pw123", "Netherlands")
+    vpn.set_place("Germany", "Berlin")
+    text = vpn.ENV_FILE.read_text()
+    assert "VPN_TYPE=openvpn" in text and "OPENVPN_USER=proton_user+pmp" in text and "OPENVPN_PASSWORD=pw123" in text
+    assert "SERVER_COUNTRIES=Germany" in text and "SERVER_CITIES=Berlin" in text
+
+
+def test_a_wireguard_setup_replaces_an_openvpn_one_and_back():
+    vpn.setup_openvpn("proton_user", "pw123")
+    assert vpn.transport() == "openvpn"
+    vpn.setup(KEY)
+    assert vpn.transport() == "wireguard" and "OPENVPN" not in vpn.ENV_FILE.read_text()
+
+
+def test_the_mtu_option_is_only_for_wireguard(monkeypatch):
+    monkeypatch.setattr(vpn, "mtu", lambda: 1280)
+    vpn.setup(KEY)
+    assert vpn._mtu_env() == ["-e", "WIREGUARD_MTU=1280"]
+    vpn.setup_openvpn("proton_user", "pw123")
+    assert vpn._mtu_env() == []
+
+
+def test_the_openvpn_password_is_kept_out_of_the_logs():
+    from mcctl import redact
+    assert "pw123" not in redact.redact("OPENVPN_PASSWORD=pw123 failed")
+
+
+def test_a_hung_docker_is_not_taken_to_mean_the_server_is_stopped(make_server, monkeypatch):
+    from mcctl import container, servers
+    s = make_server(name="pytest-hung", runtime="docker")
+    monkeypatch.setattr(container, "docker_path", lambda: "/usr/local/bin/docker")
+    monkeypatch.setattr(container, "quiet", lambda *a, **k: None)          # every call times out
+    container.forget(s.container)
+    assert not s.up()                                                      # status screens still work
+    for act in (lambda: s.require_stopped("restore a backup"), lambda: servers.delete(s.name), lambda: servers.stop(s)):
+        with pytest.raises(Fail, match="Docker isn't answering"):
+            act()
+    assert s.dir.is_dir()
+    monkeypatch.setattr(container, "quiet", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "No such object"))
+    container.forget(s.container)
+    s.require_stopped("restore a backup")                                  # "no such container" is an answer
+    container.forget(s.container)
+
+
+@pytest.fixture
+def docker_says(monkeypatch):
+    """A machine with Docker where every `docker inspect` gets the reply the test sets: (code, stdout, stderr), or None for silence."""
+    monkeypatch.setattr(dk, "docker_path", lambda: "/usr/local/bin/docker")
+    monkeypatch.setattr(dk, "_cache", {})
+    monkeypatch.setattr(dk, "_silent", set())
+    reply = {"now": None}
+    monkeypatch.setattr(dk, "quiet", lambda *args, **kw: None if reply["now"] is None else subprocess.CompletedProcess(args, *reply["now"]))
+    return reply
+
+
+@pytest.mark.parametrize("code, out, err", [
+    (1, "[]\n", "Error response from daemon: Docker Desktop is manually paused. Unpause it through the Whale menu or Dashboard."),
+    (1, "[]\n", "Error response from daemon: request returned 500 Internal Server Error for API route and version"),
+    (1, "", "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"),
+    (0, "", ""),
+], ids=["paused", "api-500", "no-permission", "gibberish"])
+def test_an_inspect_that_failed_does_not_mean_there_is_no_container(make_server, docker_says, code, out, err):
+    s = make_server(name="pytest-err", runtime="docker")
+    docker_says["now"] = (code, out, err)
+    assert not s.up()                                                      # status screens still work
+    with pytest.raises(Fail, match="Docker isn't answering"):
+        s.require_stopped("restore a backup")
+
+
+@pytest.mark.parametrize("err", [
+    "error: no such object: minecraftvps-x",
+    "Error: No such container: minecraftvps-x",
+    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+    "failed to connect to the docker API at unix:///x.sock; check if the path is correct and if the daemon is running: dial unix",
+    "error during connect: This error may indicate that the docker daemon is not running.",
+    'error during connect: Get "http://x/json": open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.',
+    "Cannot connect to Podman. Please verify your connection to the Linux system using `podman system connection list`",
+], ids=["no-object", "no-container", "no-daemon", "no-daemon-new", "no-daemon-windows", "no-desktop-windows", "no-podman"])
+def test_no_such_container_or_no_daemon_is_an_answer(docker_says, err):
+    docker_says["now"] = (1, "[]\n", err)
+    assert dk.state("minecraftvps-x") == "missing" and not dk.unanswered("minecraftvps-x")
+
+
+def test_no_backup_of_a_docker_world_while_docker_is_silent(make_server, docker_says):
+    from mcctl import backups
+    s = make_server(name="pytest-quiet", runtime="docker")
+    s.world_dir.mkdir()
+    (s.world_dir / "level.dat").write_bytes(b"x")
+    with pytest.raises(Fail, match="Docker isn't answering"):              # it may be live, and nothing could pause its saving
+        backups.make_backup(s)
+    assert not list(s.backups_dir.glob("*"))
+    docker_says["now"] = (1, "[]\n", "Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?")
+    dk.forget(s.container)
+    assert backups.make_backup(s).exists()                                 # no daemon: nothing can be running it
+
+
+@pytest.mark.parametrize("how", ["stop", "kill"])
+def test_stop_and_kill_change_nothing_while_docker_is_silent(make_server, docker_says, how):
+    from mcctl import countdown
+    s = make_server(name=f"pytest-mute-{how}", runtime="docker", desired="running")
+    countdown.schedule(s, "restart", 600, spawn=False)
+    with pytest.raises(Fail, match="Nothing was changed"):
+        getattr(servers, how)(s)
+    assert s.inst.desired == "running" and countdown.pending(s)["action"] == "restart"
+
+
+RUNNING = (0, json.dumps([{"State": {"Status": "running", "Health": {"Status": "healthy"}, "StartedAt": ""}}]), "")
+
+
+def test_docker_going_silent_after_stop_is_not_a_stopped_server(make_server, docker_says, monkeypatch):
+    monkeypatch.setattr(dk, "CACHE_SECONDS", 0)
+    monkeypatch.setattr(servers, "STOP_GRACE", 3)
+    monkeypatch.setattr(servers.time, "sleep", lambda sec: None)
+    s = make_server(name="pytest-hush", runtime="docker", desired="running")
+    docker_says["now"] = RUNNING
+
+    def told(self, command, **kw):
+        docker_says["now"] = None
+        return ""
+    monkeypatch.setattr(core.Server, "run", told)
+    with pytest.raises(Fail, match="can't tell whether it did"):
+        servers.stop(s, backup=False)
+    docker_says["now"] = RUNNING
+
+    def gone(self, command, **kw):
+        docker_says["now"] = (1, "[]", "Error: No such object: x")
+        return ""
+    monkeypatch.setattr(core.Server, "run", gone)
+    servers.stop(s, backup=False)                                          # a real answer still ends the wait
+
+
+def test_the_agent_keeps_a_server_whose_inspect_went_unanswered(make_server, docker_says, monkeypatch):
+    monkeypatch.setattr(dk, "available", lambda: True)
+    s = make_server(name="pytest-keep", runtime="docker", desired="running", keep_alive=True)
+    agent.reconcile(s, {}, first=False, now=time.time())
+    assert core.Server(s.name).inst.desired == "running"
+
+
+def test_a_scheduled_restart_is_not_dropped_because_docker_is_silent(make_server, docker_says, monkeypatch):
+    from mcctl import countdown
+    monkeypatch.setattr(dk, "CACHE_SECONDS", 0)
+    monkeypatch.setattr(countdown, "announce", lambda *a: None)
+    s = make_server(name="pytest-due", runtime="docker")
+    for reply, want in ((None, "done"), ((1, "[]", "Error: No such object: x"), "cancelled")):
+        docker_says["now"] = RUNNING
+        plan = countdown.schedule(s, "restart", 1, spawn=False)
+        docker_says["now"] = reply
+        did = []
+        assert countdown.run(s, plan["id"], sleep=lambda sec: None, clock=lambda: plan["at"], do=did.append) == want
+        assert bool(did) == (want == "done")

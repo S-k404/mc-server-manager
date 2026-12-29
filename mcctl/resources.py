@@ -46,6 +46,7 @@ class ServerStats:
     world_mb: float | None = None
     players: list = field(default_factory=list)
     max_players: int | None = None
+    managed_by: str | None = None                   # "mcserve" while mcserve runs the world (Server.owner)
 
 
 class Sampler:
@@ -121,10 +122,13 @@ class Sampler:
         st.ram_gb = mem / 2**30
         st.threads = pids
 
-    def server(self, s, with_game=True, sessions=None):
-        """Stats for one server. with_game=False skips console queries (faster). `sessions`: see core.session_names()."""
+    def server(self, s, with_game=True, sessions=None, world=True):
+        """Stats for one server. with_game=False skips console queries (faster). `sessions`: see core.session_names().
+        world=False leaves out the world's size (a walk over every region file) for callers that don't show it."""
         state = s.state(sessions)
         st = ServerStats(name=s.name, state=state, ram_max_gb=s.inst.ram_gb)
+        if state in ("running", "starting") and s.owner(sessions) == "mcserve":
+            st.managed_by = "mcserve"
         if state in ("running", "starting") and s.docker:
             self._container_stats(s, st)
         elif state in ("running", "starting"):
@@ -147,7 +151,8 @@ class Sampler:
             self._game_stats(s, st)
         else:
             self._game.pop(s.name, None)
-        st.world_mb = self.world_size_mb(s)
+        if world:
+            st.world_mb = self.world_size_mb(s)
         return st
 
     def _game_stats(self, s, st):
@@ -166,8 +171,10 @@ class Sampler:
         if m:
             st.p95 = float(m.group(2))
         parsed = parse_player_list(s.run("list"))
-        if parsed and parsed[0]:
-            st.max_players, st.players = parsed[0], parsed[1]
+        if parsed:
+            if parsed[0]:
+                st.max_players = parsed[0]
+            st.players = parsed[1]
         self._game[s.name] = (time.monotonic(), st.mspt, st.tps, st.p95, st.max_players, tuple(st.players))
 
     def world_size_mb(self, s, ttl=300):

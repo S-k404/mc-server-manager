@@ -54,20 +54,41 @@ Tabs .underline--bar {
     background: $primary 20%;
 }
 Button {
-    min-width: 12;
-    border: none;
+    min-width: 11;
+    border: tall $primary 35%;
+    background: $surface;
+    color: $text;
     height: 3;
     padding: 0 2;
     content-align: center middle;
     text-style: bold;
 }
-Button {
+Button.-default:hover {
+    background: $primary 22%;
+    border: tall $primary;
+    color: $text;
 }
-Button:hover {
-    text-style: bold reverse;
+Button.-primary {
+    border: tall $primary;
+}
+Button.-success {
+    border: tall $success;
+}
+Button.-warning {
+    border: tall $warning;
+}
+Button.-error {
+    border: tall $error;
+}
+Button:focus {
+    border: tall $accent;
+    text-style: bold underline;
 }
 Button:disabled {
-    opacity: 50%;
+    color: $text-muted;
+    background: $surface;
+    border: tall $panel;
+    text-style: none;
 }
 Input {
     border: tall $primary 25%;
@@ -163,7 +184,7 @@ Toast.-error .toast--title { color: $error; }
     border-top: hkey $primary 25%;
 }
 
-/* ---------- narrow terminals ---------- */
+/* ---------- narrow and compact terminals ---------- */
 Screen.-narrow #sidebar {
     width: 22;
 }
@@ -175,6 +196,25 @@ Screen.-narrow .tiles {
 }
 Screen.-narrow .tile {
     margin-right: 0;
+}
+Screen.-narrow .dialog {
+    max-width: 95%;
+}
+Screen.-narrow .dialog.wide {
+    width: 95%;
+}
+Screen.-narrow #files-left {
+    width: 45%;
+    min-width: 24;
+}
+Screen.-compact #cat {
+    display: none;
+}
+Screen.-compact DataTable {
+    max-height: 10;
+}
+Screen.-compact #ov-events, Screen.-compact #activity {
+    height: 6;
 }
 
 /* ---------- common ---------- */
@@ -222,7 +262,8 @@ TabPane {
 }
 .buttons Button {
     margin-right: 1;
-    min-width: 10;
+    min-width: 9;
+    padding: 0 2;
 }
 .inline-form {
     height: auto;
@@ -230,6 +271,11 @@ TabPane {
 }
 .inline-form Input {
     width: 1fr;
+}
+.inline-form Select {
+    width: auto;
+    min-width: 22;
+    max-width: 32;
 }
 .inline-form Button {
     margin-left: 1;
@@ -247,6 +293,12 @@ DataTable {
 }
 
 /* ---------- overview ---------- */
+#ov-health {
+    height: auto;
+    padding: 0 1;
+    margin: 1 0 0 0;
+    color: $text-muted;
+}
 #ov-events {
     height: 9;
     border: round $primary 30%;
@@ -294,9 +346,11 @@ DataTable {
     margin-right: 1;
     background: $surface;
     color: $text-muted;
+    border: tall $primary 20%;
 }
 .range-row Button.active {
-    background: $primary 30%;
+    background: $primary 28%;
+    border: tall $primary;
     color: $text;
     text-style: bold;
 }
@@ -348,6 +402,14 @@ Sparkline > .sparkline--min-color {
 #res-servers {
     max-height: 12;
 }
+#res-health-sec {
+    height: auto;
+    margin-top: 1;
+}
+#res-health-body {
+    height: auto;
+    padding: 0 1;
+}
 
 /* ---------- console ---------- */
 #console-bar, #console-quick {
@@ -359,12 +421,15 @@ Sparkline > .sparkline--min-color {
 }
 Button.chip {
     min-width: 8;
+    padding: 0 1;
     margin-right: 1;
     background: $surface;
     color: $text-muted;
+    border: tall $primary 20%;
 }
 Button.chip.active {
-    background: $primary 30%;
+    background: $primary 28%;
+    border: tall $primary;
     color: $text;
     text-style: bold;
 }
@@ -382,6 +447,9 @@ Button.chip.active {
 }
 
 /* ---------- players ---------- */
+#pl-access {
+    width: 28;
+}
 #pl-table {
     max-height: 20;
 }
@@ -446,6 +514,9 @@ Button.chip.active {
 }
 
 /* ---------- mods ---------- */
+#mods-preset {
+    width: 28;
+}
 #mods-table {
     max-height: 12;
 }
@@ -458,7 +529,8 @@ Confirm, NewServer, TextResult {
     align: center middle;
 }
 .dialog {
-    width: 60;
+    width: 64;
+    max-width: 95%;
     height: auto;
     border: round $primary;
     background: $panel;
@@ -466,9 +538,15 @@ Confirm, NewServer, TextResult {
 }
 .dialog.wide {
     width: 84;
+    max-width: 95%;
 }
 .dialog.tall {
     height: 80%;
+}
+#bl-table, #sp-table {
+    height: 1fr;
+    max-height: 20;
+    margin-top: 1;
 }
 #new-scroll {
     height: auto;
@@ -486,6 +564,15 @@ Confirm, NewServer, TextResult {
     text-style: bold;
     color: $primary;
     margin-bottom: 1;
+    width: 100%;
+}
+.dialog-desc {
+    color: $text;
+    margin-bottom: 1;
+    width: 100%;
+}
+.dialog > Label {
+    width: 100%;
 }
 .dialog-buttons {
     height: auto;
@@ -529,11 +616,18 @@ Confirm, NewServer, TextResult {
     border: round $primary 30%;
 }
 #files-actions {
+    layout: grid;
+    grid-size: 2;
+    grid-gutter: 0 1;
     height: auto;
+    margin-top: 1;
 }
 #files-actions Button {
     width: 100%;
-    margin-top: 1;
+    margin-top: 0;
+    margin-bottom: 1;
+    min-width: 8;
+    padding: 0 1;
 }
 #files-right {
     width: 1fr;

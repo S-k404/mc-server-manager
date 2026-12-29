@@ -53,10 +53,12 @@ full-screen dashboard in the same terminal.
 - **Servers.** Create a Fabric, Quilt, NeoForge, Forge, Paper or vanilla server on any Minecraft version in one command. The right
   Java runtime is downloaded for it. Start, stop and restart with in-game countdown warnings, clone, rename, and move to another
   Minecraft version with a safety net (`mc upgrade`). Run it natively or inside a Docker container, on the same folder.
-- **Looked after.** A background agent (launchd on macOS, systemd on Linux) starts servers at login, restarts them after a crash,
+- **Looked after.** A background agent (launchd on macOS, systemd on Linux, Task Scheduler on Windows) starts servers at login, restarts them after a crash,
   runs scheduled backups and daily restarts, and sends alerts to the desktop and optionally a Discord channel.
 - **Mods.** Search and install from Modrinth with their dependencies, update, pin. `mc mods doctor` reads every jar's own
   metadata to find mods that are missing something, in conflict, duplicated or built for the wrong version, and fixes the safe cases.
+  `mc start` refuses a server with blocking mod problems, keeps the last set of mods that booted, and `mc crash` names the mod
+  behind a crash. `mc tune` checks performance mods and `mc pregen` pre-generates the world around spawn.
   Datapacks, resource packs and `.mrpack` modpacks (import and export for friends' game clients) are covered too.
 - **Players.** Operators, whitelist, bans, kicks, private messages and a profile for each player. Offline-mode servers can use a
   login mod, and player data is migrated when you switch modes. `mc game` has quick helpers: time, weather, teleport, give, border.
@@ -69,6 +71,10 @@ full-screen dashboard in the same terminal.
   (on macOS) to each connected player. `mc support` prints one block for a bug report with passwords, keys and addresses stripped out.
 - **A dashboard** with tabs for the live console, overview, players, game helpers, a file editor, mods, backups, network, settings
   and resources. It stays quiet when nothing is happening.
+- **A menu bar icon (macOS)** with a status dot and the player count, and pages for players, the network, the system and recent
+  activity; see [docs/MENUBAR.md](docs/MENUBAR.md).
+- **Shares its folder with the mcserve web portal.** Both tools take the same locks on `servers/<name>/`; whichever started a world
+  owns it, and mc shows a world mcserve runs as "managed by mcserve" and leaves it alone.
 
 ## Quick start
 
@@ -172,7 +178,9 @@ See [SECURITY.md](SECURITY.md) to report a problem.
 | [docs/COMMANDS.md](docs/COMMANDS.md) | Every command, generated from the CLI |
 | [docs/DOCKER.md](docs/DOCKER.md) | The ProtonVPN port-forward stack, the Docker runtime, share modes, the sign-in proxy |
 | [docs/REMOTE.md](docs/REMOTE.md) | Running `mc` on a VPS |
+| [docs/MENUBAR.md](docs/MENUBAR.md) | The macOS menu bar icon |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
+| [CHANGES.md](CHANGES.md) | The detailed development log behind it |
 
 ## Contributing
 

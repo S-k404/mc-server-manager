@@ -3,6 +3,7 @@ import threading
 
 import psutil
 
+from mcctl import resources
 from mcctl.resources import Sampler
 
 
@@ -130,3 +131,13 @@ def test_sampling_many_servers_asks_tmux_once_and_caches_slow_lookups(make_serve
     for _ in range(5):
         assert platform.vpn_active() and platform.lan_ip() == "10.0.0.5"
     assert sorted(runs) == [1, 2]                                           # each real lookup ran once, not five times
+
+
+def test_game_stats_populates_players_without_max_players(make_server, monkeypatch):
+    s = make_server("a")
+    sampler = resources.Sampler()
+    st = resources.ServerStats(name="a", state="running")
+    monkeypatch.setattr(s, "run", lambda cmd: "There are 2 players online: Alex, Steve" if cmd == "list" else "")
+    sampler._game_stats(s, st)
+    assert st.players == ["Alex", "Steve"]
+    assert st.max_players is None

@@ -42,7 +42,10 @@ class Confirm(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            yield Label(self.question, classes="dialog-title")
+            title, _, desc = self.question.partition("\n")
+            yield Label(title, classes="dialog-title", markup=False)      # a file or mod name with [brackets] is just text
+            if desc:
+                yield Label(desc, classes="dialog-desc", markup=False)
             with Horizontal(classes="dialog-buttons"):
                 yield Button(self.yes_label, variant="error" if self.danger else "primary", id="yes")
                 yield Button("Cancel", id="no")
@@ -444,6 +447,121 @@ class AskText(ModalScreen[str | None]):
 
     def on_button_pressed(self, event: Button.Pressed):
         self.dismiss(self.query_one("#ask-input", Input).value.strip() or None if event.button.id == "ok" else None)
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+
+class BlocklistModal(ModalScreen[None]):
+    """Manage blocked player name regex patterns."""
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, server):
+        super().__init__()
+        self.server = server
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog wide tall"):
+            yield Label(f"Blocked name patterns on '{self.server.name}'", classes="dialog-title")
+            yield Static("Names matching these regular expressions are kicked and banned on join.", classes="hint")
+            from .widgets import CopyTable
+            yield CopyTable(id="bl-table", cursor_type="row", zebra_stripes=True)
+            with Horizontal(classes="inline-form"):
+                yield Input(placeholder="Add pattern, e.g. ^bad_.*", id="bl-pattern")
+                yield Button("Add", id="bl-add", variant="success")
+                yield Button("Remove selected", id="bl-remove", variant="error")
+            yield Static("", id="bl-error", classes="error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Close", variant="primary", id="close")
+
+    def on_mount(self):
+        t = self.query_one("#bl-table")
+        t.add_columns("Pattern")
+        self.refill()
+
+    def refill(self):
+        from .. import moderation
+        t = self.query_one("#bl-table")
+        t.clear()
+        patterns = moderation.blocklist(self.server)
+        for p in patterns:
+            t.add_row(p, key=p)
+        self.query_one("#bl-error", Static).update("" if patterns else "No blocked patterns.")
+
+    def on_button_pressed(self, event: Button.Pressed):
+        bid = event.button.id
+        from .. import moderation
+        if bid == "bl-add":
+            val = self.query_one("#bl-pattern", Input).value.strip()
+            if not val:
+                return self.query_one("#bl-error", Static).update("Enter a regex pattern.")
+            try:
+                moderation.block_add(self.server, val)
+                self.query_one("#bl-pattern", Input).value = ""
+                self.refill()
+            except Exception as e:
+                self.query_one("#bl-error", Static).update(str(e))
+        elif bid == "bl-remove":
+            t = self.query_one("#bl-table")
+            if t.row_count > 0 and t.cursor_coordinate is not None:
+                key = t.coordinate_to_cell_key(t.cursor_coordinate).row_key.value
+                try:
+                    moderation.block_remove(self.server, key)
+                    self.refill()
+                except Exception as e:
+                    self.query_one("#bl-error", Static).update(str(e))
+        elif bid == "close":
+            self.dismiss(None)
+
+    def action_close(self):
+        self.dismiss(None)
+
+
+class SingleplayerPicker(ModalScreen[Path | None]):
+    """Pick a world from the local singleplayer or Prism Launcher saves."""
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, title="From my singleplayer worlds"):
+        super().__init__()
+        self.title_text = title
+        self.saves = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog wide tall"):
+            yield Label(self.title_text, classes="dialog-title")
+            yield Static("Pick a world from your singleplayer or Prism Launcher saves to import.", classes="hint")
+            from .widgets import CopyTable
+            yield CopyTable(id="sp-table", cursor_type="row", zebra_stripes=True)
+            yield Static("", id="sp-error", classes="error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Choose", variant="primary", id="choose")
+                yield Button("Cancel", id="cancel")
+
+    def on_mount(self):
+        import time
+        from .. import worlds
+        t = self.query_one("#sp-table")
+        t.add_columns("World", "Version", "Source", "Last played")
+        self.saves = worlds.singleplayer_saves()
+        if not self.saves:
+            self.query_one("#sp-error", Static).update("No singleplayer or Prism worlds found on this computer.")
+        else:
+            for s in self.saves:
+                played_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(s.last_played)) if s.last_played else "-"
+                t.add_row(s.name, s.version or "-", s.source, played_str, key=str(s.path))
+
+    def on_button_pressed(self, event: Button.Pressed):
+        if event.button.id == "choose":
+            t = self.query_one("#sp-table")
+            if t.row_count > 0 and t.cursor_coordinate is not None:
+                row_key = t.coordinate_to_cell_key(t.cursor_coordinate).row_key.value
+                self.dismiss(Path(row_key))
+            else:
+                self.dismiss(None)
+        else:
+            self.dismiss(None)
 
     def action_cancel(self):
         self.dismiss(None)

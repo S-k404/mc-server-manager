@@ -232,7 +232,7 @@ def test_mods_tab_lists_datapacks_and_opens_a_mods_config(make_server):
             app.action_tab("mods")
             await pilot.pause(0.5)
             pane = app.pane("mods")
-            names = {r for r in (pane.query_one("#dp-table").get_row_at(i)[0] for i in range(pane.query_one("#dp-table").row_count))}
+            names = {str(r) for r in (pane.query_one("#dp-table").get_row_at(i)[0] for i in range(pane.query_one("#dp-table").row_count))}
             assert names == {"cool.zip", "loose-folder"}
             files_pane = app.pane("files")
             opened = []
@@ -424,7 +424,7 @@ def test_dashboard_renames_a_server_and_its_world(make_server, monkeypatch):
             app.screen.query_one("#ok", Button).press()
             for _ in range(40):
                 await pilot.pause(0.1)
-                if (s.dir / "Lobby World").exists():
+                if (s.dir / "Lobby World").exists() and s.prop("level-name") == "Lobby World":      # the folder moves first, then level-name follows
                     break
             assert (s.dir / "Lobby World" / "level.dat").exists() and s.prop("level-name") == "Lobby World"
 

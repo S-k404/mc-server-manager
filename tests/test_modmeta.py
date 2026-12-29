@@ -157,3 +157,20 @@ def test_parse_version():
     assert modmeta.parse_version("v2.0+build.5") == (2, 0)
     assert modmeta.parse_version("0.100.1-beta") == (0, 100, 1)
     assert modmeta.parse_version("25w14a") is None
+
+
+def test_a_jar_is_read_once_until_it_changes(tmp_path, monkeypatch):
+    jar = tmp_path / "a.jar"
+
+    def write(version):
+        with zipfile.ZipFile(jar, "w") as z:
+            z.writestr("fabric.mod.json", json.dumps({"schemaVersion": 1, "id": "a", "version": version}))
+    write("1.0")
+    reads = []
+    real = modmeta._inspect_file
+    monkeypatch.setattr(modmeta, "_inspect_file", lambda *a: reads.append(1) or real(*a))
+    assert [modmeta.inspect(jar, ("fabric.mod.json",)).version for _ in range(3)] == ["1.0"] * 3 and len(reads) == 1
+    write("2.0.0")
+    assert modmeta.inspect(jar, ("fabric.mod.json",)).version == "2.0.0" and len(reads) == 2
+    jar.write_bytes(b"half a download")
+    assert all(modmeta.inspect(jar, ("fabric.mod.json",)).problem for _ in range(2)) and len(reads) == 4   # never remembered

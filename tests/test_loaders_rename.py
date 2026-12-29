@@ -39,6 +39,40 @@ def test_gc_flags_scale_with_heap_and_offer_zgc():
     assert "-XX:+UseZGC" in z and not any("G1" in f for f in z)
 
 
+COMPACT = "-XX:+UseCompactObjectHeaders"
+
+
+def test_compact_headers_need_java_25_g1_and_the_setting_on():
+    assert COMPACT in loaders.gc_flags(4, "g1", 25) and COMPACT in loaders.gc_flags(16, "g1", 26)
+    assert COMPACT not in loaders.gc_flags(4, "g1", 21)                       # an older JVM refuses an option it does not know
+    assert COMPACT not in loaders.gc_flags(4, "g1", 24)                       # experimental there, not a product flag
+    assert COMPACT not in loaders.gc_flags(4, "g1")                           # Java version unknown: leave it out
+    assert COMPACT not in loaders.gc_flags(4, "zgc", 25)                      # ZGC stays as it was measured
+    assert COMPACT not in loaders.gc_flags(4, "g1", 25, compact=False)
+
+
+def test_a_server_gets_compact_headers_from_its_java_and_its_setting(make_server):
+    s = make_server("c25", java_major=25)
+    assert s.inst.compact_headers is True and COMPACT in s.java_flags()      # on by default; the flags still end with the launch args
+    assert s.java_flags()[-3:] == ["-jar", "fabric-server-launch.jar", "nogui"]
+    assert COMPACT not in make_server("c21", port=25570, java_major=21).java_flags()
+    assert COMPACT not in make_server("zg", port=25571, java_major=25, gc="zgc").java_flags()
+    off = make_server("off", port=25572, java_major=25, compact_headers=False)
+    assert COMPACT not in off.java_flags()
+
+
+def test_compact_headers_setting_is_saved_and_asks_for_a_restart(make_server, monkeypatch):
+    from mcctl import settings_schema
+    s = make_server()
+    assert settings_schema.current(s, settings_schema.BY_KEY["compact_headers"]) == "true"
+    assert settings_schema.apply(s, "compact_headers", "false") == "saved" and s.inst.compact_headers is False
+    assert COMPACT not in s.java_flags()
+    monkeypatch.setattr(core.Server, "up", lambda self, sessions=None: True)
+    assert settings_schema.apply(s, "compact_headers", "true") == "restart" and COMPACT in s.java_flags()
+    with pytest.raises(Fail):
+        settings_schema.apply(s, "compact_headers", "maybe")
+
+
 def test_gc_setting_is_validated_and_saved(make_server):
     from mcctl import settings_schema
     s = make_server()

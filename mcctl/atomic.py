@@ -49,3 +49,32 @@ def write_atomic(path, data, mode=None):
 
 def write_json_atomic(path, data, indent=2, mode=None):
     write_atomic(path, json.dumps(data, indent=indent) + "\n", mode)
+
+
+def rotate(path, max_bytes=1_000_000, keep=3):
+    """When `path` is over `max_bytes`, move it to path.1 (older ones to .2 ... .keep, the oldest is dropped). Never raises."""
+    try:
+        if os.stat(path).st_size <= max_bytes:
+            return
+    except OSError:
+        return
+    for n in range(keep, 1, -1):
+        with contextlib.suppress(OSError):
+            os.replace(f"{path}.{n - 1}", f"{path}.{n}")
+    with contextlib.suppress(OSError):
+        os.replace(path, f"{path}.1")
+
+
+def append_log(path, text, max_bytes=1_000_000, keep=3):
+    """Append `text` to a log file (making its folder), rotating it first when it is too big. A log must never be the reason
+    something fails: this never raises, and returns whether the text was written."""
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rotate(path, max_bytes, keep)
+        with open(path, "a", encoding="utf-8", errors="replace") as f:
+            f.write(text)
+        return True
+    except (OSError, ValueError):
+        return False
+
