@@ -36,11 +36,14 @@ mc blocklist add <pattern>           Block names matching a pattern, e.g. '^admi
 mc blocklist list                    Show the blocked name patterns.
 mc blocklist remove <pattern>        Stop blocking a pattern.
 mc cancel                            Cancel a restart/stop countdown (mc restart --in 5m).
-mc cat [setting]                     Show a cat. `mc cat off` / `mc cat on` turns the occasional cats after commands off/on; `mc cat all` is a gallery of every
+mc cat [setting]                     Show a cat. `mc cat off` / `mc cat on` turns the occasional cats after commands off/on; `mc cat often` / `mc cat always`
 mc chat                              The chat on its own: follow it live (Ctrl+C leaves), search the old logs (--search), or say something (--send, --talk).
 mc clone <source> <new>              Copy a server's mods and settings into a new server.
 mc cmd <command>                     Run any server console command and show the reply.
 mc commands [topic]                  List all mc commands with descriptions, or inspect a specific command.
+mc config                            Tool-wide settings (CurseForge API key, where mc serv is).
+mc config curseforge-key [key]       Set, view or clear the CurseForge API key (stored securely in .mc-settings.json with 0600 permissions).
+mc config mcserve-url [url]          Show or change where mc looks for mc serv (the menu bar's "Open mc serv" uses it). This Mac's addresses only.
 mc console                           Live server console (type commands; Ctrl-b then d to leave it running). Only the chat: mc chat. Everything at once: mc.
 mc cracked [state]                   Let non-Mojang ("cracked") accounts join: on (adds EasyAuth logins) / off. No argument shows the state.
 mc crash                             Explain why the server last crashed.
@@ -83,11 +86,11 @@ mc info                              Addresses players use to join (what your sh
 mc kick <name> [reason]              Kick a player.
 mc kill [which]                      Force-stop a frozen server (loses progress since the last autosave): mc kill, mc kill all.
 mc lan                               Let friends on your Wi-Fi join by a name, not the number (the same as: mc share mode local).
-mc llm                               A tiny local language model, in Docker, that reads a new mod's page and tells you what setup it needs. Off until `mc llm start`.
-mc llm model [name]                  Show or change the model (see ollama.com/library; a small one is plenty).
+mc llm                               A small language model on this Mac (your own Ollama, or a copy in Docker) that reads a new mod's page and explains things. mc only ever shows what it says.
+mc llm model [name]                  Show or change the model (see ollama.com/library; a small one is plenty). Nothing is downloaded.
 mc llm notes <state>                 Turn the notes after each new mod install on or off (the model stays available for `mc mods explain`).
-mc llm start                         Start the model container (first time: downloads its image and the model, about 1 GB).
-mc llm stop                          Stop it. Downloaded models stay in the Docker volume.
+mc llm start                         Use the Ollama on this Mac. Without one, run a copy in Docker (first time: downloads about 1 GB).
+mc llm stop                          Stop using the model. Removes mc's own Docker copy only; your Ollama app is left running.
 mc loaders                           What you can run: Fabric, Quilt, NeoForge, Forge, Paper or vanilla, and what each is for.
 mc logs [lines]                      Show the server log.
 mc menubar                           Menu bar icon (macOS): servers, Docker, VPN and players in a small popover.
@@ -97,20 +100,19 @@ mc menubar preview                   Draw the icon and every page into PNG files
 mc menubar restart                   Take the icon away and show it again, on the newest code.
 mc menubar status                    Is the icon running, and where did it put itself on the screen.
 mc menubar stop                      Take the icon away now (servers keep running).
-mc config curseforge-key [key]         Save, view or clear your CurseForge API key (stored securely in .mc-settings.json with 0600 permissions).
-mc mods                              Mods from Modrinth and CurseForge (filtered to the server's version + loader).
-mc mods add [names]                  Install mods (+ required dependencies), from Modrinth or CurseForge (cf:<slug>), or a named set with --preset.
+mc mods                              Mods from Modrinth (filtered to the server's version + loader).
+mc mods add [names]                  Install mods (+ required dependencies), or a named set with --preset.
 mc mods add-jar <path>               Copy a downloaded mod or plugin .jar into mods/ or plugins/ (for ones that aren't on Modrinth); it must suit this server's loader.
 mc mods config                       Look at every mod's config file: unreadable ones, empty ones, and Simple Voice Chat's port. --fix repairs them.
-mc mods curseforge-key [key]         Save, view or clear your CurseForge API key (alias for mc config curseforge-key).
+mc mods curseforge-key [key]         Set, view or clear the CurseForge API key.
 mc mods disable [name]               Switch a mod off without removing it (the way to find which mod crashes the server). Stop the server first. Undo: mc mods enable.
 mc mods doctor [jar]                 Find mods that need something (a library, setup, another version) or clash, and say how to fix it.
 mc mods enable [name]                Switch a mod that was switched off back on. Stop the server first.
-mc mods explain <name>               Have the tiny local model read a mod's page and say what it does and what setup it needs (needs: mc llm start).
+mc mods explain <name>               Have the small local model read a mod's page and say what it does and what setup it needs (uses your Ollama).
 mc mods pin [name]                   Keep a mod at its current version. Without a name, pick one from the list.
 mc mods remove [names]               Uninstall mods. Without a name, pick one from the list.
 mc mods rollback [number]            Put the mods folder back as it was in a saved copy. What it replaces is kept too, so this can be undone. Stop the server first.
-mc mods search <query>               Find mods that work on this server (--source modrinth | curseforge | all).
+mc mods search <query>               Find mods that work on this server.
 mc mods snapshots                    The saved copies of the mods folder (one is made before every add, remove, update and switch). Roll back with: mc mods rollback N.
 mc mods unpin [name]                 Allow a pinned mod to update again. Without a name, pick one from the list.
 mc mods update                       Update all unpinned mods.
@@ -184,13 +186,13 @@ mc whitelist off
 mc whitelist on
 mc whitelist online
 mc whitelist remove <names>
-mc world                             List, import, export, rename, duplicate or compact the world, or start a new one.
-mc world compact                     Defragment and compact region (.mca) files to reclaim disk space (--dry-run, --no-backup, --upgrade).
+mc world                             List, import, export, rename or duplicate the world, or start a new one.
+mc world compact [which]             Defragment and compact region (.mca) files to reclaim disk space: mc world compact.
 mc world duplicate <new>             Make a new server with a copy of this world, the same mods and settings. Stop this server first.
 mc world export [folder]             Zip the world to share it, or copy it into your singleplayer saves (--singleplayer).
 mc world import [path]               Swap in a world from a .zip or folder (old one kept). A world from a newer Minecraft than the server is refused.
 mc world list                        The world, the worlds that were put aside, and the backups: size, Minecraft version, seed, and how to bring each back.
 mc world new                         Put the world aside (into backups/) and make a new one the next time the server starts. Stop the server first.
-mc world optimize                    Optimize and defragment world files (same as: mc world compact).
+mc world optimize [which]            Optimize and compact world files: mc world optimize.
 mc world rename <new>                Rename the world (its folder and level-name). Stop the server first.
 ```

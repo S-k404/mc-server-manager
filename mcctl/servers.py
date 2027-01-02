@@ -5,10 +5,11 @@ import shutil
 import time
 from datetime import datetime
 
-from . import backups, config, events, game, loaders, moderation, mods, platform, provision, share, voice
+from . import backups, config, events, game, loaders, moderation, mods, platform, provision, relay, share, voice
 from . import container as dk
-from .core import (BACKUPS, MCSERVE_KEY, MCSERVE_MARKER, NAME_RE, SERVERS, Server, all_servers, die, dir_size, free_port,
-                   get_server, info, need_gb, ok, port_open, progress, require_disk, save_setting, setting, tmux, used_ports, warn)
+from .core import (BACKUPS, MCSERVE_KEY, MCSERVE_MARKER, NAME_RE, SERVERS, Busy, Refused, Server, all_servers, die, dir_size, forget_java,
+                   free_port, get_server, info, need_gb, ok, port_open, progress, require_disk, save_setting, setting, tmux,
+                   used_ports, warn)
 from .platform import total_ram_gb
 
 # Runs the server, then records its exit code so we can tell a crash from a clean stop.
@@ -34,11 +35,54 @@ def _preflight_mods(s):
     die(f"Blocked starting '{s.name}': {len(probs)} mod problem(s) found ({first.message}).  " + " | ".join(hints))
 
 
+def _eula_missing(s):
+    """True when Java left because the EULA is not accepted: that is waiting for a person, not a failure."""
+    try:
+        return "eula=true" not in (s.dir / "eula.txt").read_text(encoding="utf-8", errors="replace").replace(" ", "").lower()
+    except OSError:
+        return False
+
+
+def _start_failed(s, error, run):
+    """Write down why a world did not start. Busy, a world somebody else runs and the EULA are not failures."""
+    if isinstance(error, (Busy, Refused)) or s.mcserve_run() is not None or _eula_missing(s):
+        return
+    events.note(s.name, "crash" if run else "alert", str(error), "start_failed", id=run and f"{run}-failed")
+    error.recorded = True                   # whoever catches it does not write it a second time
+
+
+def record_crash(s, headline):
+    """A world that went down on its own. A run that never came up is a failed start, under the id `start` itself uses, so one
+    failure is written once whoever sees it first."""
+    started = s.started_at()
+    run = events.run_id(s.name, started)
+    never_up = run and not events.has(f"{run}-up") and time.time() - started < 600
+    events.note(s.name, "crash", headline, "start_failed" if never_up else "crash", id=run and f"{run}-failed")
+
+
+def note_up(s, run):
+    """The good news that ends a failed start."""
+    events.note(s.name, "start", "is up", "started", id=run and f"{run}-up")
+
+
 def start(s, wait=True, force_mods=False):
+    """Start a server. A start that fails is written down, whoever asked for it (command, dashboard, icon or agent)."""
+    launched = {}
+    try:
+        _start(s, wait, force_mods, launched)
+    except Exception as e:                              # noqa: BLE001 - written down and passed on
+        _start_failed(s, e, launched.get("run"))
+        raise
+
+
+def _start(s, wait, force_mods, launched):
     s.refuse_if_mcserve()                     # mcserve started it, so mcserve owns it (and a stale marker never blocks a start)
     with s.op_lock("starting"):               # held while launching, not while waiting for it to come up
         s.refuse_if_mcserve()                 # again inside the lock: mcserve takes the same lock to start a world
         if s.up():
+            where = s.elsewhere()
+            if where:
+                raise Refused(f"{where} It wasn't started again.")
             from . import menubar                            # a server that was already up (started before the icon existed) gets its icon too
             menubar.ensure_running()
             return ok(f"'{s.name}' is already running.")
@@ -87,6 +131,7 @@ def start(s, wait=True, force_mods=False):
                  "/bin/sh", "-c", RUNNER, "mc-run", *s.launch_argv(java))
         s.update(desired="running")
         events.add(s.name, "start", "started")
+        launched["run"] = events.run_id(s.name, s.started_at())
         from . import menubar                                # the menu bar icon (macOS) shows up with the first server
         menubar.ensure_running()
     if not wait:
@@ -109,6 +154,8 @@ def start(s, wait=True, force_mods=False):
         if s.listening(0.5):
             progress("\n")
             mods.mark_good(s)
+            note_up(s, launched.get("run"))
+            relay.ensure_quietly(s)                          # Friends on my Wi-Fi, when it is switched on for this world
             return ok(f"'{s.name}' is up on port {s.port}" + (" (Docker)." if s.docker else "."))
         progress(".")
         time.sleep(1)
@@ -150,6 +197,7 @@ def stop(s, backup=None, wait=True, force=False):
         for waited in range(STOP_GRACE):
             if not s.up() and not _docker_silent(s):    # Docker saying nothing is not the server being gone
                 progress("\n")
+                relay.close(s)                               # shut the Wi-Fi door at once, not at the relay's next look
                 events.add(s.name, "stop", "stopped")
                 return ok(f"'{s.name}' stopped.")
             if waited and waited % STOP_RESEND == 0:
@@ -189,8 +237,12 @@ def restart(s):
 def kill(s):
     """Force-stop a hung server (unsaved progress since the last autosave is lost)."""
     s.refuse_if_mcserve()
+    forget_java()
     if not s.up():
         s.refuse_if_docker_is_silent()
+    where = s.elsewhere()
+    if where:
+        die(f"{where} mc can't force-stop it from here (a normal stop still works: mc -s {s.name} stop).")
     s.update(desired="stopped")
     _drop_pending_restart(s)
     if not s.up():
@@ -206,6 +258,7 @@ def kill(s):
         stuck = end_processes(procs)                    # a hung JVM ignores the hang-up tmux sends, and would keep the port and the world
         if stuck:
             die(f"'{s.name}' is still running (process {', '.join(str(p.pid) for p in stuck)} would not end). Try: kill -9 {stuck[0].pid}")
+    relay.close(s)
     events.add(s.name, "kill", "force-stopped")
     ok(f"'{s.name}' force-stopped.")
 
@@ -245,7 +298,7 @@ def launch_container(s):
     port, rcon = s.port, inst.rcon_port
     args = ["--name", s.container, "--network", dk.NETWORK, "--label", f"mc.server={s.name}",
             "-i", "-w", "/data", "-v", f"{s.dir}:/data",
-            "-p", f"{share.publish_host()}{port}:{port}",               # hidden mode: the game port on this machine only
+            "-p", f"{share.publish_host(s)}{port}:{port}",              # hidden mode / Wi-Fi switch: this machine only
             "-p", f"127.0.0.1:{rcon}:{rcon}",                           # RCON only on this machine
             "--memory", f"{int((inst.ram_gb + 1.5) * 1024)}m", "--stop-timeout", "120",
             *dk.HARDENING, "--pids-limit", "4096",
@@ -256,7 +309,7 @@ def launch_container(s):
             "--health-timeout", "5s", "--health-retries", "3", "--health-start-period", "300s"]
     if voice.installed(s):      # Docker publishes TCP only unless told otherwise, and the mod's audio is UDP
         vp = voice.udp_port(s)
-        args += ["-p", f"{share.publish_host()}{vp}:{vp}/udp"]
+        args += ["-p", f"{share.publish_host(s)}{vp}:{vp}/udp"]
     if platform.IS_LINUX:  # on a Mac, Docker Desktop maps file ownership itself
         args += ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
     dk.run(*args, image, "java", *s.java_flags())

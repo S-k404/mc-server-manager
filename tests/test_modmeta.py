@@ -129,6 +129,13 @@ def test_wrong_loader_unreadable_and_broken_jars(tmp_path):
     assert "unreadable" in bad.problem and bad.kind == "fabric.mod.json"
 
 
+def test_a_raw_line_break_in_the_description_is_not_a_broken_mod(tmp_path):
+    """Fabric loads such a mod, so mc must not block the start over it."""
+    p = write(tmp_path, "seat.jar", {"fabric.mod.json": '{"id": "seat", "version": "1.2.6.4", "description": "one\n\ttwo"}'})
+    m = modmeta.inspect(p, FABRIC)
+    assert (m.id, m.version, m.problem) == ("seat", "1.2.6.4", "")
+
+
 def test_yaml_subset():
     y = modmeta.parse_yaml("# c\nname: 'A b'  # trailing\nlist:\n- x\n- y\nflow: [a, \"b\"]\nnest:\n  k:\n    on: true\nempty:\n")
     assert y == {"name": "A b", "list": ["x", "y"], "flow": ["a", "b"], "nest": {"k": {"on": True}}, "empty": None}

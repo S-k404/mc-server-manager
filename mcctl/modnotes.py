@@ -1,4 +1,4 @@
-"""After a mod is installed, have the tiny local model (llm.py) read its page and say what it does and what setup it needs.
+"""After a mod is installed, have the small local model (llm.py) read its page and say what it does and what setup it needs.
 
 Small models make things up, so nothing it says is taken on trust:
   - a setup step is shown only if the model quotes a sentence that really is on the page (checked here, in plain code);
@@ -168,7 +168,7 @@ def after_install(items):
     if not llm.notes_on():
         return
     if not llm.ready():
-        info("Mod notes are on but the local model isn't running: mc llm start")
+        info("Mod notes are on but the local model isn't running: open the Ollama app, or run mc llm start")
         return
     for item in items:
         if len(item["text"]) < MIN_TEXT:
@@ -209,10 +209,10 @@ def find_page(s, name):
 
 def explain(s, name):
     """Lines describing one mod, for `mc mods explain` and the dashboard."""
-    if not llm.enabled():
-        die("The local model is off. Start it once (about 1 GB, runs in Docker): mc llm start")
+    if not llm.allowed():
+        die("The local model is switched off for mc. Turn it on with: mc llm start")
     if not llm.ready():
-        die("The local model isn't answering. Start it: mc llm start")
+        die("The local model isn't answering. Open the Ollama app, or run: mc llm start")
     item = find_page(s, name)
     if len(item["text"]) < MIN_TEXT:
         die(f"{item['title']} has no page text to read.")

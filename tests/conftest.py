@@ -1,8 +1,10 @@
 """Point mcctl at a throwaway MC_HOME before it is imported, and give tests fake servers."""
+import errno
 import getpass
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -12,6 +14,32 @@ from pathlib import Path
 HOME = Path(tempfile.mkdtemp(prefix="mc-test-home-"))
 os.environ["MC_HOME"] = str(HOME)
 os.environ["MC_NO_MENUBAR"] = "1"        # a test that starts a server must never pop up a real menu bar icon
+os.environ["MC_NO_RELAY"] = "1"          # ... and must never open a port on the Wi-Fi ("Friends on my Wi-Fi")
+# Any tmux a test (or a program it starts) really runs gets its own empty socket folder: never the person's running worlds.
+os.environ.pop("TMUX", None)
+os.environ.pop("TMUX_PANE", None)
+os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="mc-t-")
+# ... and no test may touch the ports a real world is using on this machine: to a test they are simply closed and taken.
+OFF_LIMITS = {*range(25565, 25580), *range(24454, 24458)}     # game, console and voice ports of real worlds
+
+
+def _keep_off(name, answer):
+    real = getattr(socket.socket, name)
+
+    def guarded(self, address, *rest):
+        if isinstance(address, tuple) and len(address) > 1 and address[1] in OFF_LIMITS:
+            return answer()
+        return real(self, address, *rest)
+    setattr(socket.socket, name, guarded)
+
+
+def _raise(error):
+    raise error
+
+
+_keep_off("connect", lambda: _raise(ConnectionRefusedError(errno.ECONNREFUSED, "a port tests may not touch")))
+_keep_off("connect_ex", lambda: errno.ECONNREFUSED)
+_keep_off("bind", lambda: _raise(OSError(errno.EADDRINUSE, "a port tests may not touch")))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest  # noqa: E402
@@ -24,6 +52,8 @@ _platform.total_ram_gb = lambda: 32
 
 from mcctl import core  # noqa: E402
 
+core_scan_java = core._scan_java          # the real one, for the tests about it
+
 
 @pytest.fixture(autouse=True)
 def no_real_tmux(monkeypatch):
@@ -32,11 +62,27 @@ def no_real_tmux(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_java(monkeypatch):
+    """Tests never look at the Java processes of this machine. One that is about them calls core_scan_java itself."""
+    monkeypatch.setattr(core, "_scan_java", lambda: {})
+    monkeypatch.setattr(core, "_JAVA", (0.0, {}))
+
+
+@pytest.fixture(autouse=True)
 def no_real_docker(monkeypatch):
     """Tests never run the real docker (a machine with Docker running would pull images and touch its containers). A test that needs a
     docker answer patches `container.docker`/`require`/... itself; one that forgot gets "Docker isn't installed" on every machine."""
     from mcctl import container
     monkeypatch.setattr(container, "docker_path", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_ollama(monkeypatch):
+    """Tests never talk to the Ollama running on this machine, and don't care whether one is installed. A test that needs a model
+    points `llm.PORT` at its own stand-in."""
+    from mcctl import llm
+    monkeypatch.setattr(llm, "PORT", 1)                  # nothing listens there
+    monkeypatch.setattr(llm, "host_app", lambda: None)
 
 
 @pytest.fixture(autouse=True)

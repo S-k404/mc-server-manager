@@ -95,9 +95,11 @@ def save_text(s, path, text):
     p = resolve(s, path)
     if any(part in HIDDEN_NAMES for part in p.relative_to(s.dir.resolve()).parts):
         die("That's mc's own state; it isn't edited here.")
-    if p.name in SERVER_OWNED and s.up():
-        die(f"Stop '{s.name}' before saving {p.name}: the running server rewrites it, so your edit would be lost "
-            "(settings and players have their own tabs that apply live).")
+    if p.name in SERVER_OWNED:
+        if s.up():
+            die(f"Stop '{s.name}' before saving {p.name}: the running server rewrites it, so your edit would be lost "
+                "(settings and players have their own tabs that apply live).")
+        s.refuse_if_port_answers()
     if p.exists() and not is_text(p):
         die(f"{p.name} isn't a small text file.")
     validate(s, p, text)

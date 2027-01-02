@@ -1298,17 +1298,18 @@ class Dashboard(App):
             name = pane.selected("mods-table")
             if not name:
                 return self.notify("Pick an installed mod first.", severity="warning")
-            if not llm.enabled() or not llm.ready():
+            if not llm.allowed() or not llm.ready():
                 def _start_and_explain(yes):
                     if yes:
                         def _work():
-                            if not llm.ready():
+                            if not llm.allowed() or not llm.ready():
                                 llm.start()
                             return modnotes.explain(s, name)
                         self.run_task(f"Start model & explain {name}", _work,
                                       after=lambda out: self.push_screen(TextResult(f"About {name}", "\n".join(out), markup=False)))
                 return self.push_screen(
-                    Confirm(f"The local model is off.\nStart it in Docker to explain '{name}' (about 1 GB)?", "Start"),
+                    Confirm(f"The local model is off.\nUse it to explain '{name}'? mc uses the Ollama app on this Mac "
+                            "when it is open. Without Ollama it runs a copy in Docker (about 1 GB).", "Start"),
                     _start_and_explain
                 )
             self.run_task(f"Read the {name} page", modnotes.explain, s, name,

@@ -11,6 +11,19 @@ Record of progress bars, spinners, and interactive indicators added across long-
 
 ---
 
+## 2026-12-29: restart and new world from mc serv
+
+- **`mc api`** has four more requests: `server.restart` (at once, or after `seconds` with the in-game countdown),
+  `server.countdown`, `server.cancel` and `world.new`. New error codes: `running` and `not_running`.
+- **`mc world new`** makes a full backup and checks it first (`--no-backup` to skip), copies the world's data packs into the
+  new world (`--no-datapacks` to skip), and takes `--same-seed` and `--type same`. If anything fails, the old world and
+  `server.properties` stay as they were.
+- **Seeds** are no longer written into events or `logs/mc.log`, and `mc api events` leaves out the ones written before.
+- The same seed can now be read from a Minecraft 26.1 or newer world (`data/minecraft/world_gen_settings.dat`).
+- `mc cancel` still says the countdown is cancelled when the console doesn't answer.
+
+---
+
 ## 2026-12-24: 3.1.1, safer when Docker or RCON doesn't answer
 
 - **Docker saying nothing is no longer read as "stopped".** `mc stop` and `mc kill`, backups and world changes refuse, or say
@@ -511,3 +524,49 @@ responsiveness optimizations, and automated test additions implemented during pr
 - **Test Suite Verification:**
   - Full test suite verified: **1,409 passed, 0 failed**.
 
+
+---
+
+## 15. mc serv door, your own Ollama, and Friends on my Wi-Fi (2026-12-26)
+
+- **The local model uses the Ollama on this Mac first** (`mcctl/llm.py`): `mc llm` no longer says Docker isn't running when
+  the Ollama app answers. The Docker copy is only used without Ollama. `mc llm stop` leaves your Ollama running, and mc never
+  downloads a model unless you ask. `mc doctor` reports the model.
+- **`mc api <verb>`** (hidden, for mc serv): one JSON answer per request, arguments on stdin, a fixed list of checked verbs,
+  no passwords or keys. Worlds mc serv runs are read only. It can explain a mod, crash, setting or problem, and suggest up to
+  three settings changes that only a person can apply.
+- **Friends on my Wi-Fi** (`mcctl/relay.py`), per world, off by default: the world and its console stay on this Mac and a small
+  relay opens only the game and voice chat ports. Not offered while the whitelist is off, in hidden mode, or while
+  EasyAuth still remembers logins by address (unpaid accounts). IP bans don't work
+  for players who join this way.
+- `.gitignore`: `/install/` and `/exports/`. `scripts/pre-push-check.sh` + `.githooks/pre-push` (turn on with
+  `git config core.hooksPath .githooks`).
+
+---
+
+## 16. A menu bar menu that is easier to read and click (2026-12-26)
+
+- **Layout** (`mcctl/menupages.py`, `menubar_mac.py`): a world picker (every world, each with Start or Stop) and four named
+  tabs: Overview, Players, Settings, More. Larger text, rows and buttons at least 28 points high, hover highlight, tips,
+  keyboard (arrows, Tab, Return, Esc) and VoiceOver.
+- **Clicks answer at once**: "Starting..." or "Stopping...", then a tick or the reason it failed, in the menu.
+- **The icon stays by default** (new switch "Keep the icon when nothing runs"). A crash shows a triangle, not a dot.
+- **mc serv**: "Open mc serv" appears while its page answers on this Mac (`mcserve_url`, default http://localhost:8080).
+  Worlds mc serv runs are marked and stopped there.
+- **Updates** (`mcctl/menubar.py`): `mc agent hold` now keeps the icon on its current code too, and an icon that lands behind
+  the notch after restarting itself starts afresh once.
+
+
+---
+
+## 17. A running world is never called stopped because of where mc was run (2026-12-27)
+
+- **Fixed:** run from inside another tmux, `mc` asked that tmux, so a running world showed as "stopped" and could be started
+  twice or have its files changed. mc now always talks to your own default tmux server, and `mc console` works from inside
+  another tmux (press Ctrl-b twice, then d, to leave it).
+- **Second guard:** a world also counts as running when Java is working in its folder, even if tmux knows nothing about it.
+  `mc` then says where it is; `mc stop` still stops it, and start, restore, upgrade and the like refuse. Changes to a world's
+  files are also refused while something answers on its port.
+- `mc config mcserve-url [address]` says where mc serv is when it isn't on port 8080 (this Mac's addresses only).
+- **Fixed:** a Fabric mod with a raw line break or tab in its description was called broken and blocked the start, although
+  Fabric loads it. `--force-mods` is no longer needed for that.

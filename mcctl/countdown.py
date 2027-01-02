@@ -14,7 +14,7 @@ import time
 from . import container as dk
 from . import events, servers
 from .atomic import write_json_atomic
-from .core import ROOT, die, ok
+from .core import ROOT, die, ok, warn
 
 ACTIONS = {"restart": "restarting", "stop": "stopping"}
 WARN_AT = (600, 300, 120, 60, 30, 15, 10, 5, 3, 2, 1)     # seconds left at which the players are told
@@ -97,7 +97,10 @@ def cancel(s, say=True, now=None):
     _path(s).unlink(missing_ok=True)
     events.add(s.name, "info", f"{plan['action']} cancelled")
     if say and s.accepting():
-        s.run(f"say The {plan['action']} was cancelled.")
+        try:
+            s.run(f"say The {plan['action']} was cancelled.")
+        except Exception as e:          # noqa: BLE001 - the countdown is gone: a silent console mustn't say it isn't
+            warn(f"Couldn't tell the players: {e}")
     ok(f"Cancelled the {plan['action']} of '{s.name}'.")
 
 

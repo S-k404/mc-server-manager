@@ -131,12 +131,13 @@ def check_vpn(state, now, address=None):
 
 
 # ---------- delivery ----------
-def deliver(level, server, text, log=None):
-    """Mac notification + event log + webhook. Never raises."""
+def deliver(level, server, text, log=None, record=True):
+    """Mac notification + event log + webhook. Never raises. `record=False` when the event log has it already."""
     title = {"alert": "[!] mc alert", "resolved": "[ok] mc resolved", "info": "mc"}.get(level, "mc")
     if log:
         log(f"{title}: {text}")
-    events.add(server, "alert" if level != "info" else "info", f"{level}: {text}")
+    if record:
+        events.add(server, "alert" if level != "info" else "info", f"{level}: {text}")
     try:
         if setting("notifications", True):
             platform.notify(title, text)

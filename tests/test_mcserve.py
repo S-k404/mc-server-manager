@@ -2,6 +2,7 @@
 the start guard on busy ports, and copies that never carry mcserve's identity."""
 import json
 import os
+import subprocess
 import time
 import zipfile
 
@@ -278,9 +279,16 @@ def test_vpn_stop_all_skips_an_mcserve_world_with_a_note(live, monkeypatch):
 # ----- the console of a world mcserve runs: RCON or nothing -----
 @pytest.fixture
 def typed(monkeypatch):
-    """Every tmux command mc tries to run."""
+    """Every tmux command mc tries to run (other than listing sessions to check what is up)."""
     calls = []
-    monkeypatch.setattr(core, "tmux", lambda *a, **k: calls.append(a))
+
+    def fake(*a, **k):
+        if a and a[0] == "list-sessions":
+            return subprocess.CompletedProcess(["tmux", *a], 1, "", "")
+        calls.append(a)
+        return subprocess.CompletedProcess(["tmux", *a], 0, "", "")
+
+    monkeypatch.setattr(core, "tmux", fake)
     return calls
 
 

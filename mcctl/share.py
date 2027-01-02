@@ -11,6 +11,9 @@ Unset (the default), nothing changes: the invite shows the Wi-Fi address like it
           `dns-sd`) instead of the number. That only hides the number from casual view: anyone on the same Wi-Fi who looks can
           still find this Mac. The name is a child process kept alive by the agent; it changes no system setting.
 
+A world whose "Friends on my Wi-Fi" switch has been used (relay.py) listens on 127.0.0.1 in every mode: while the switch is on,
+a small relay is what faces the Wi-Fi.
+
 mc never changes another app's settings or the system's: the Mac's own Bonjour name is only read, never set.
 """
 import json
@@ -44,26 +47,35 @@ def mode():
     return m if m in MODES else None
 
 
-def wanted_bind():
+def _this_mac_only(s):
+    """True for a world whose Friends on my Wi-Fi switch was used: the relay (or nothing) faces the Wi-Fi, never the world."""
+    if s is None:
+        return False
+    from . import relay                         # imports this module
+    return bool(relay.setting(s))
+
+
+def wanted_bind(s=None):
     """The `server-ip` this mode wants: loopback (hidden), empty = every interface (local), or None = leave it alone."""
-    return {"hidden": LOOPBACK, "local": ""}.get(mode())
+    return LOOPBACK if _this_mac_only(s) else {"hidden": LOOPBACK, "local": ""}.get(mode())
 
 
-def publish_host():
+def publish_host(s=None):
     """Docker servers publish their game port on this prefix of `-p`."""
-    return f"{LOOPBACK}:" if mode() == "hidden" else ""
+    return f"{LOOPBACK}:" if mode() == "hidden" or _this_mac_only(s) else ""
 
 
 def apply_bind(s):
     """Called before a server starts: put `server-ip` where the mode wants it. A server-ip somebody set on purpose to
     something else is only replaced for hidden (which needs loopback), never in local mode."""
-    want = wanted_bind()
+    want = wanted_bind(s)
     if want is None or s.docker:
         return
     cur = s.prop("server-ip")
     if want == LOOPBACK and cur != LOOPBACK:
         s.set_prop("server-ip", LOOPBACK)
-        info(f"  hidden mode: '{s.name}' listens on this Mac only (server-ip={LOOPBACK})")
+        why = "hidden mode" if mode() == "hidden" else "Friends on my Wi-Fi"
+        info(f"  {why}: '{s.name}' listens on this Mac only (server-ip={LOOPBACK})")
     elif want == "" and cur == LOOPBACK:
         s.set_prop("server-ip", "")
         info(f"  local mode: '{s.name}' listens on the Wi-Fi again (server-ip cleared)")
@@ -185,7 +197,7 @@ def personal_name_warning():
 def needs_restart(s):
     """Does this running server have to restart before the current mode applies? Mirrors apply_bind (and, for Docker,
     the host address its game port was published on)."""
-    want = wanted_bind()
+    want = wanted_bind(s)
     if want is None or not s.up():
         return False
     if s.docker:
@@ -218,6 +230,9 @@ def set_mode(new, say=ok):
         say(f"Friends can join as {host()}:<port>")
     else:
         bonjour_stop()
+        from . import relay
+        for s in all_servers():
+            relay.close(s)                                   # hidden means nothing of this Mac's faces the Wi-Fi
         if not vpn.enabled():
             warn("Hidden mode shares only the Docker VPN address, and the Docker VPN isn't set up: nobody can join until "
                  "it is (mc vpn setup).")

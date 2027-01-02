@@ -245,6 +245,9 @@ def ban_ip(s, target, reason=""):
         if not found:
             die(f"mc has no recorded address for {target}. Ban the address itself: mc ban-ip 1.2.3.4")
         ip = check_ip(found)
+    from . import relay                          # imported here: only this function needs it
+    if relay.setting(s) == "on":
+        warn(relay.NO_IP_BANS)
     _starting(s)
     if s.accepting():
         s.run_and_show(f"ban-ip {ip} {reason}".strip())

@@ -8,6 +8,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import ssl
@@ -45,6 +46,10 @@ class Fail(Exception):
 
 class Busy(Fail):
     """Another operation already holds the lock (a backup is running, the agent is mid-restart, ...)."""
+
+
+class Refused(Fail):
+    """mc would not do it (the world is somebody else's): nothing was tried, so it is not a failure to report."""
 
 
 def die(msg):
@@ -285,14 +290,77 @@ TMUX_MISSING = ("tmux isn't installed, and mc runs every server inside it. Insta
                 "brew install tmux (macOS) or sudo apt install tmux (Linux), then try again.")
 
 
+def tmux_env():
+    """The environment every tmux call gets: without TMUX and TMUX_PANE. Run from inside another tmux, mc would otherwise ask THAT
+    server and call a running world stopped (and could start it a second time). TMUX_TMPDIR stays: it says where the default
+    server's socket is."""
+    return {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+
+
+def default_tmux_socket():
+    """Where the tmux server mc talks to listens (not Windows)."""
+    return os.path.realpath(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", "default"))
+
+
+def tmux_socket_of(pid):
+    """The socket of the tmux server process `pid` runs in, or None. Only the TMUX variable is read from its environment."""
+    import psutil
+    try:
+        return psutil.Process(pid).environ().get("TMUX", "").split(",")[0] or None
+    except (psutil.Error, OSError):
+        return None
+
+
+def _is_java(proc):
+    return (proc.info.get("name") or "").lower().startswith("java")
+
+
+def _scan_java():
+    """{(device, inode) of its working folder: pid} for every Java process this user can see, leaving out the ones this very
+    process is running (an installer, a world upgrade)."""
+    import psutil
+    found, me = {}, os.getpid()
+    for proc in psutil.process_iter(["name"]):
+        try:
+            if not _is_java(proc) or me in (a.pid for a in proc.parents()):
+                continue
+            st = os.stat(proc.cwd())
+        except (psutil.Error, OSError):
+            continue
+        found[(st.st_dev, st.st_ino)] = proc.pid
+    return found
+
+
+# A scan costs about 30 ms of CPU on a busy Mac, and the menu bar asks every second while something starts, so what it found is
+# kept for a while. Anything about to change a world looks again first (forget_java: every op_lock does it).
+JAVA_TTL = 5.0
+_JAVA = (0.0, {})                   # (when it was read, what _scan_java found)
+
+
+def forget_java():
+    global _JAVA
+    _JAVA = (0.0, {})
+
+
+def java_folders():
+    """_scan_java(), shared by the questions that come within JAVA_TTL of each other."""
+    global _JAVA
+    at, found = _JAVA
+    if not at or time.monotonic() - at >= JAVA_TTL:
+        found = _scan_java()
+        _JAVA = (time.monotonic(), found)
+    return found
+
+
 def tmux(*args, capture=False):
     """Run a tmux command. Without tmux installed there are no sessions (status, the dashboard and the agent just see nothing running);
     only starting a server, which needs one, stops with a sentence on how to install it."""
     global _SESSIONS
     if args and args[0] in SESSION_CHANGES:
         _SESSIONS = (0.0, frozenset())              # the next question must ask tmux again
+        forget_java()
     try:
-        return subprocess.run([TMUX, *args], capture_output=capture, text=True)
+        return subprocess.run([TMUX, *args], capture_output=capture, text=True, env=tmux_env())
     except FileNotFoundError:
         if args and args[0] in ("new-session", "new"):
             die(TMUX_MISSING)
@@ -573,10 +641,13 @@ class Server:
             config.save(self.cfg_path, inst)
         return inst
 
+    @contextlib.contextmanager
     def op_lock(self, what, wait=10.0):
         """Hold this server's operation lock: only one of start / stop / backup / restore / upgrade / rename / import runs at a
         time, whether it came from the CLI, the dashboard or the agent. Raises Busy (a Fail) after `wait` seconds."""
-        return file_lock(self.dir / ".mc-lock", what, wait, label=f"'{self.name}'")
+        with file_lock(self.dir / ".mc-lock", what, wait, label=f"'{self.name}'"):
+            forget_java()                    # whatever is done under this lock must see the Java processes as they are now
+            yield
 
     def busy(self):
         """What is running on this server right now (a sentence), or None."""
@@ -672,20 +743,49 @@ class Server:
 
     def owner(self, sessions=None):
         """Who runs this world now: "mcserve" (a live mcserve marker), "mc" (mc's own tmux session, Windows process or
-        container) or None (nobody: it is stopped)."""
+        container), "elsewhere" (Java is running in its folder but none of those have it) or None (nobody: it is stopped)."""
         if self.mcserve_run() is not None:
             return "mcserve"
-        return "mc" if self._mc_up(sessions) else None
+        if self._mc_up(sessions):
+            return "mc"
+        return "elsewhere" if self.stray() is not None else None
 
     def refuse_if_mcserve(self):
         """The tool that started a world owns it: mc doesn't start, stop or change files of a world mcserve runs."""
         if self.mcserve_run() is not None:
-            die(f"'{self.name}' is running under mcserve; stop it from the mcserve portal.")
+            raise Refused(f"'{self.name}' is running under mcserve; stop it from the mcserve portal.")
 
     def up(self, sessions=None):
-        """Process alive: mc's own process (see _mc_up) or a live mcserve run (mcserve_run). A world mcserve runs counts as up, so
-        everything that wants a stopped server (restore, rename, upgrade...) leaves it alone."""
-        return self._mc_up(sessions) or self.mcserve_run() is not None
+        """Process alive: mc's own process (see _mc_up), a live mcserve run (mcserve_run), or Java working in this world's folder
+        that neither knows about (stray). All of them count, so everything that wants a stopped server (start, restore, rename,
+        upgrade...) leaves it alone."""
+        return self._mc_up(sessions) or self.mcserve_run() is not None or self.stray() is not None
+
+    def stray(self):
+        """The pid of a Java process working in this world's folder, or None. It is how a world is still seen when it was started
+        from inside another tmux, by hand, or lost its session."""
+        try:
+            st = os.stat(self.dir)
+        except OSError:
+            return None
+        pid = java_folders().get((st.st_dev, st.st_ino))
+        if pid is None:
+            return None
+        import psutil
+        return pid if psutil.pid_exists(pid) else None
+
+    def elsewhere(self):
+        """A sentence saying where this world runs when it is running but mc's tmux, Docker and mcserve don't have it, else None."""
+        if self._mc_up() or self.mcserve_run() is not None:
+            return None
+        pid = self.stray()
+        if pid is None:
+            return None
+        sock = tmux_socket_of(pid)
+        if sock and os.path.realpath(sock) != default_tmux_socket():
+            return (f"'{self.name}' is running on another tmux server. See it with: "
+                    f"tmux -S {shlex.quote(sock)} attach -t {self.session}")
+        return f"'{self.name}' is running outside mc (Java process {pid})."
 
     def _mc_up(self, sessions=None):
         """mc's own process is alive: the tmux session (or Windows process) exists, or the container is running/restarting.
@@ -795,7 +895,7 @@ class Server:
             return winrunner.java_pid(self)
         out = tmux("list-panes", "-t", f"={self.session}:", "-F", "#{pane_pid}", capture=True).stdout.split()
         if not out:
-            return None
+            return self.stray()
         import psutil
         try:
             root = psutil.Process(int(out[0]))
@@ -862,6 +962,9 @@ class Server:
             from . import winrunner
             winrunner.send_command(self, command)
             return
+        where = self.elsewhere()
+        if where:
+            die(f"{where} mc can't type into it from here, and RCON doesn't answer.")
         tmux("send-keys", "-t", f"={self.session}:", "-l", command)
         tmux("send-keys", "-t", f"={self.session}:", "Enter")
 
@@ -915,9 +1018,24 @@ class Server:
 
     def require_stopped(self, action):
         self.refuse_if_mcserve()
+        forget_java()
+        where = self.elsewhere()
+        if where:
+            die(f"{where} Stop it before you {action}: mc -s {self.name} stop")
         if self.up():
             die(f"Stop '{self.name}' before you {action}: mc -s {self.name} stop")
         self.refuse_if_docker_is_silent()
+        self.refuse_if_port_answers()
+
+    def refuse_if_port_answers(self):
+        """A second guard for anything that changes a world's files: whatever answers on its port may be this world, started in a
+        way mc can't see."""
+        if not port_open("127.0.0.1", self.port, 0.5):
+            return
+        if any(o.name != self.name and o.port == self.port and o.up() for o in all_servers()):
+            return                                      # another of mc's worlds holds that port, so it isn't this one
+        die(f"Port {self.port} is answering, so '{self.name}' may be running where mc can't see it. Nothing was changed; "
+            "stop whatever uses that port, then try again.")
 
     def refuse_if_docker_is_silent(self):
         """up() says False when Docker doesn't reply. That is good enough for a status line, not for touching the world's files.

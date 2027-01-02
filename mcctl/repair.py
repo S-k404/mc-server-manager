@@ -30,6 +30,7 @@ def repair_mods(s):
     is running or busy."""
     if s.up():
         raise Fail(f"'{s.name}' is running; stop it first: mc -s {s.name} stop")
+    s.refuse_if_port_answers()
     did = []
     with s.op_lock("repairing mods", wait=0):                 # a backup, a start or a person's repair is under way: not now
         items = modconfig.check(s)

@@ -32,8 +32,11 @@ TEXELS = {
 EXPAND = 1.1                                                  # texels overlap their neighbours a little: no hairline gaps
 
 # the status dot sits on the cube's lower right corner
-BADGE = (14.3, 3.7, 3.0)                 # centre x, centre y, radius (the dark edge must stay inside the 18 x 18 picture)
-BADGE_RING = 0.9                         # width of the dark edge that keeps it readable on any menu bar
+BADGE = (13.8, 4.2, 3.8)                 # centre x, centre y, radius (the dark edge must stay inside the 18 x 18 picture)
+BADGE_RING = 0.8                         # width of the dark edge that keeps it readable on any menu bar
+# after a crash it is a triangle with "!" instead: told apart without seeing red
+CRASH_BADGE = ((13.0, 9.6), (17.55, 0.45), (8.45, 0.45))
+CRASH_MARK = ((12.3, 3.4, 1.4, 3.6), (12.3, 1.3, 1.4, 1.4))        # x, y, width, height of the "!"
 
 # level -> NSColor class method (menubar_mac) and a hex colour (svg preview)
 LEVEL_COLOR = {"good": "systemGreenColor", "busy": "systemBlueColor", "warn": "systemOrangeColor",
@@ -108,9 +111,13 @@ def svg(level="good", px=72, dot=True):
             parts.append(f'<polygon points="{_pts(poly)}" fill="{_hex(rgb)}"/>')
     parts.append(f'<polygon points="{_pts(OUTLINE)}" fill="none" stroke="#000" stroke-opacity="0.55" stroke-width="0.6" '
                  'stroke-linejoin="round"/>')
-    if dot:
+    if dot and level == "bad":
+        parts.append(f'<polygon points="{_pts(CRASH_BADGE)}" fill="{LEVEL_HEX[level]}" stroke="#000" stroke-opacity="0.5" '
+                     f'stroke-width="{BADGE_RING}" stroke-linejoin="round"/>')
+        parts += [f'<rect x="{x}" y="{SIZE - y - h}" width="{w}" height="{h}" fill="#fff"/>' for x, y, w, h in CRASH_MARK]
+    elif dot:
         cx, cy, r = BADGE
         parts.append(f'<circle cx="{cx}" cy="{SIZE - cy}" r="{r}" fill="{LEVEL_HEX[level]}" stroke="#000" '
-                     f'stroke-opacity="0.45" stroke-width="{BADGE_RING}"/>')
+                     f'stroke-opacity="0.5" stroke-width="{BADGE_RING}"/>')
     parts.append("</svg>")
     return "".join(parts)

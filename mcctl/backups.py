@@ -1,4 +1,5 @@
 """World backups, restores, imports and exports. Nothing here deletes a world outright."""
+import contextlib
 import hashlib
 import json
 import os
@@ -12,7 +13,8 @@ from pathlib import Path
 
 from . import events, platform
 from .atomic import write_json_atomic
-from .core import MCSERVE_MARKER, ROOT, Fail, dir_size, die, info, need_gb, ok, require_disk, warn
+from .core import (BACKUPS, MCSERVE_MARKER, ROOT, Busy, Fail, Refused, dir_size, die, info, need_gb, ok, require_disk,
+                   warn)
 
 
 def world_bytes(s):
@@ -34,8 +36,21 @@ def unpacked_bytes(src):
     return 0
 
 
+@contextlib.contextmanager
+def _noting_failure(s, label):
+    """Write down a backup that could not be made, whoever asked for it. Busy, a refusal and a world mc serv runs are not
+    failures, and an export is not a backup."""
+    try:
+        yield
+    except Exception as e:
+        if label != "export" and not isinstance(e, (Busy, Refused)) and s.mcserve_run() is None:
+            events.note(s.name, "alert", f"backup failed: {e}", "backup_failed")
+            e.recorded = True
+        raise
+
+
 def make_backup(s, label="world"):
-    with s.op_lock("backing up"):
+    with s.op_lock("backing up"), _noting_failure(s, label):
         s.backups_dir.mkdir(parents=True, exist_ok=True)
         require_disk(s.backups_dir, need_gb(world_bytes(s)), f"back up '{s.name}'")
         running = s.accepting()
@@ -68,10 +83,9 @@ def make_backup(s, label="world"):
         result = verify(name)
     if result["ok"]:
         ok(f"'{s.name}' backed up and verified: {name.relative_to(ROOT)} ({name.stat().st_size / 1e6:.1f} MB)")
-        events.add(s.name, "backup", f"{name.name} ({name.stat().st_size / 1e6:.1f} MB, verified)")
+        events.add(s.name, "backup", f"{name.name} ({name.stat().st_size / 1e6:.1f} MB, verified)", type="backup_ok")
     else:
         warn(f"'{s.name}' backup {name.name} FAILED verification: {result['problem']}. Don't rely on it.")
-        events.add(s.name, "alert", f"backup {name.name} failed verification: {result['problem']}")
     return name
 
 
@@ -139,6 +153,8 @@ def verify(p, record=True):
             write_json_atomic(sidecar(p), out, indent=None)
         except OSError:
             pass
+    if record and not out["ok"] and p.parent.parent == BACKUPS:
+        events.add(p.parent.name, "alert", f"backup {p.name} failed verification: {out['problem']}", type="backup_check_failed")
     return out
 
 
@@ -261,15 +277,38 @@ def describe_text(d):
 
 
 def move_world_aside(s, reason):
-    """Move the current world (and Paper's Nether / End folders) into backups/; nothing is deleted."""
+    """Move the current world (and Paper's Nether / End folders) into backups/; nothing is deleted. Returns the (was, is_now)
+    pairs it moved, the world itself first (none when there is no world yet). A move that fails half way is undone."""
+    moved = []
     worlds = s.world_dirs()
     if worlds:
         s.backups_dir.mkdir(parents=True, exist_ok=True)
-        dest = s.backups_dir / f"world-before-{reason}-{datetime.now():%Y%m%d-%H%M%S}"
-        shutil.move(str(worlds[0]), dest)
-        for extra in worlds[1:]:
-            shutil.move(str(extra), dest / extra.name)
+        base = f"world-before-{reason}-{datetime.now():%Y%m%d-%H%M%S}"
+        dest, n = s.backups_dir / base, 1
+        while dest.exists():                # twice within a second: never move a world into the one kept a moment ago
+            n += 1
+            dest = s.backups_dir / f"{base}-{n}"
+        try:
+            for src in worlds:
+                to = dest / src.name if moved else dest
+                shutil.move(str(src), str(to))
+                moved.append((src, to))
+        except BaseException:
+            try:
+                put_world_back(moved)
+            except OSError as e:
+                die(f"Couldn't put the world back. It is safe in backups/{s.name}/{dest.name}: {e}")
+            raise
         ok(f"Previous world kept at backups/{s.name}/{dest.name}")
+    return moved
+
+
+def put_world_back(moved):
+    """Undo move_world_aside. Never onto a folder that has appeared meanwhile: shutil.move would put the world inside it."""
+    for was, now in reversed(moved):
+        if was.exists():
+            raise OSError(f"{was.name} is there again")
+        shutil.move(str(now), str(was))
 
 
 DIMENSION_SUFFIXES = ("_nether", "_the_end")        # Paper keeps the Nether and the End in <world>_nether and <world>_the_end
